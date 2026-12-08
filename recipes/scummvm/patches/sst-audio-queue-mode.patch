@@ -1,0 +1,255 @@
+--- a/backends/mixer/mixer.h	2026-03-28 15:11:36
++++ b/backends/mixer/mixer.h	2026-04-27 01:07:23
+@@ -56,6 +56,17 @@
+ 	virtual int resumeAudio() = 0;
+ 
+ 	/**
++	 * SST: pump the audio queue from the engine main thread.  Default is
++	 * a no-op (callback-mode mixer managers don't need this).  When queue
++	 * mode is enabled (e.g. on single-CPU Solaris 7 boxes where the SDL
++	 * audio LWP gets preempted for whole TS quanta and can't refill
++	 * /dev/audio in time), the SDL mixer manager fills the SDL audio
++	 * queue from this method instead of waiting for the audio LWP to
++	 * call back.  Pump is called from OSystem_SDL::delayMillis().
++	 */
++	virtual void pump() {}
++
++	/**
+ 	 * Returns true if this is a null device and won't output any audio.
+ 	 */
+ 	virtual bool isNullDevice() const { return false; }
+--- a/backends/mixer/sdl/sdl-mixer.h	2026-03-28 15:11:36
++++ b/backends/mixer/sdl/sdl-mixer.h	2026-04-27 01:07:45
+@@ -41,6 +41,12 @@
+ 	 */
+ 	virtual void init();
+ 
++	/**
++	 * SST: pump the SDL audio queue when SCUMM_AUDIO_QUEUE=1.  No-op
++	 * otherwise.  See pump() in MixerManager base class for rationale.
++	 */
++	virtual void pump() override;
++
+ 	// Used by Event recorder
+ 
+ 	/**
+@@ -91,6 +97,12 @@
+ #if SDL_VERSION_ATLEAST(3, 0, 0)
+ 	SDL_AudioStream *_stream = nullptr;
+ #endif
++
++	/* SST: queue mode state.  Active iff _queueMode is true.  */
++	bool _queueMode;
++	SDL_AudioDeviceID _queueDevId;
++	byte *_queueBuf;
++	int _queueBufSize;
+ };
+ 
+ #endif
+--- a/backends/mixer/sdl/sdl-mixer.cpp	2026-04-27 01:07:11
++++ b/backends/mixer/sdl/sdl-mixer.cpp	2026-04-27 01:09:18
+@@ -19,6 +19,7 @@
+  *
+  */
+ 
++#define FORBIDDEN_SYMBOL_ALLOW_ALL
+ #include "common/scummsys.h"
+ 
+ #if defined(SDL_BACKEND)
+@@ -28,6 +29,8 @@
+ #include "common/system.h"
+ #include "common/config-manager.h"
+ #include "common/textconsole.h"
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ #if defined(PLAYSTATION3) || defined(PSP2) || defined(NINTENDO_SWITCH)
+ #define SAMPLES_PER_SEC 48000
+@@ -37,7 +40,8 @@
+ #define SAMPLES_PER_SEC 11025
+ #endif
+ 
+-SdlMixerManager::SdlMixerManager() : _isSubsystemInitialized(false), _isAudioOpen(false) {
++SdlMixerManager::SdlMixerManager() : _isSubsystemInitialized(false), _isAudioOpen(false),
++	_queueMode(false), _queueDevId(0), _queueBuf(nullptr), _queueBufSize(0) {
+ }
+ 
+ SdlMixerManager::~SdlMixerManager() {
+@@ -48,8 +52,14 @@
+ 	SDL_CloseAudioDevice(SDL_GetAudioStreamDevice(_stream));
+ 	SDL_DestroyAudioStream(_stream);
+ #else
+-	if (_isAudioOpen)
++	if (_queueMode && _queueDevId) {
++		SDL_CloseAudioDevice(_queueDevId);
++		_queueDevId = 0;
++	} else if (_isAudioOpen) {
+ 		SDL_CloseAudio();
++	}
++	free(_queueBuf);
++	_queueBuf = nullptr;
+ #endif
+ 
+ 	if (_isSubsystemInitialized)
+@@ -67,6 +77,15 @@
+ 	// Get the desired audio specs
+ 	SDL_AudioSpec desired = getAudioSpec(SAMPLES_PER_SEC);
+ 
++	/* SST: opt-in queue mode.  When SCUMM_AUDIO_QUEUE=1 we drive audio
++	 * from the main thread via SDL_QueueAudio() instead of running the
++	 * mixer in SDL's audio LWP.  Diagnosed as the cure for the choppy/
++	 * 300ms-burst pattern on single-CPU SS-4. */
++	{
++		const char *_sst_qmode = getenv("SCUMM_AUDIO_QUEUE");
++		_queueMode = (_sst_qmode && _sst_qmode[0] == '1');
++	}
++
+ 	// Start SDL Audio subsystem
+ #if SDL_VERSION_ATLEAST(3, 0, 0)
+ 	if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+@@ -96,7 +115,38 @@
+ 	// Needed as SDL_OpenAudio as of SDL-1.2.14 mutates fields in
+ 	// "desired" if used directly.
+ 	SDL_AudioSpec fmt = desired;
++
++	if (_queueMode) {
++		/* SST queue mode: open via SDL_OpenAudioDevice with NULL callback so
++		 * SDL2 internally uses its buffer-queue path.  The audio LWP becomes
++		 * a dumb queue drainer (memcpy + write to /dev/audio, ~10us). */
++		fmt.callback = nullptr;
++		fmt.userdata = nullptr;
++		_queueDevId = SDL_OpenAudioDevice(nullptr, 0, &fmt, &_obtained, 0);
++		if (_queueDevId == 0) {
++			warning("SST: SDL_OpenAudioDevice queue mode failed: %s — falling back to callback mode",
++			        SDL_GetError());
++			_queueMode = false;
++		} else {
++			_isAudioOpen = true;
++			_queueBufSize = _obtained.size;
++			if (_queueBufSize <= 0) {
++				/* compute manually if SDL didn't fill it (s16 = 2 bpc) */
++				_queueBufSize = _obtained.samples * _obtained.channels * 2;
++			}
++			_queueBuf = (byte *)malloc(_queueBufSize);
++			if (!_queueBuf)
++				error("SST: out of memory allocating audio queue buffer");
++			memset(_queueBuf, 0, _queueBufSize);
++			fprintf(stderr,
++			        "SST: audio queue mode active dev=%u freq=%d ch=%d samples=%d size=%d\n",
++			        (unsigned)_queueDevId, _obtained.freq, _obtained.channels,
++			        _obtained.samples, _queueBufSize);
++			fflush(stderr);
++		}
++	}
+ 
++	if (!_queueMode) {
+ 	// Start SDL audio with the desired specs
+ 	if (SDL_OpenAudio(&fmt, &_obtained) != 0) {
+ 		warning("Could not open audio device: %s", SDL_GetError());
+@@ -119,6 +169,7 @@
+ 
+ 		_obtained = desired;
+ 	}
++	} /* end !_queueMode */
+ #endif
+ 
+ 	debug(1, "Output sample rate: %d Hz", _obtained.freq);
+@@ -146,7 +197,12 @@
+ 	assert(_mixer);
+ 	_mixer->setReady(true);
+ 
+-	startAudio();
++	if (_queueMode) {
++		/* queue mode: start the device draining; main-thread pump() feeds it */
++		SDL_PauseAudioDevice(_queueDevId, 0);
++	} else {
++		startAudio();
++	}
+ }
+ 
+ #if !SDL_VERSION_ATLEAST(3, 0, 0)
+@@ -265,7 +321,12 @@
+ 	SDL_CloseAudioDevice(SDL_GetAudioStreamDevice(_stream));
+ 	SDL_DestroyAudioStream(_stream);
+ #else
+-	SDL_CloseAudio();
++	if (_queueMode && _queueDevId) {
++		SDL_CloseAudioDevice(_queueDevId);
++		_queueDevId = 0;
++	} else {
++		SDL_CloseAudio();
++	}
+ #endif
+ 	_audioSuspended = true;
+ }
+@@ -280,13 +341,67 @@
+ 	if (SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(_stream)))
+ 		return -1;
+ #else
+-	if (SDL_OpenAudio(&_obtained, nullptr) < 0) {
+-		return -1;
++	if (_queueMode) {
++		SDL_AudioSpec fmt = _obtained;
++		fmt.callback = nullptr;
++		fmt.userdata = nullptr;
++		_queueDevId = SDL_OpenAudioDevice(nullptr, 0, &fmt, &_obtained, 0);
++		if (_queueDevId == 0) return -1;
++		SDL_PauseAudioDevice(_queueDevId, 0);
++	} else {
++		if (SDL_OpenAudio(&_obtained, nullptr) < 0) {
++			return -1;
++		}
++		SDL_PauseAudio(0);
+ 	}
+-	SDL_PauseAudio(0);
+ #endif
+ 	_audioSuspended = false;
+ 	return 0;
+ }
+ 
++/* SST queue-mode pump.  Called from OSystem_SDL::delayMillis (main thread).
++ * Keeps SDL's internal audio queue topped up to ~300 ms so the audio LWP's
++ * sole job is memcpy-from-queue + write-to-/dev/audio (~10us).  Total work
++ * per pump call is bounded: <=8 mixCallback invocations of ~50us each. */
++void SdlMixerManager::pump() {
++#if !SDL_VERSION_ATLEAST(3, 0, 0)
++	if (!_queueMode || !_isAudioOpen || _queueDevId == 0 || !_queueBuf)
++		return;
++
++	/* bytes per second = freq * channels * 2 (s16 only) */
++	Uint32 bps = (Uint32)_obtained.freq * _obtained.channels * 2;
++	if (bps == 0) return;
++
++	const Uint32 target_ms = 300;
++	Uint32 target_bytes = (Uint32)((uint64)target_ms * bps / 1000);
++	Uint32 queued = SDL_GetQueuedAudioSize(_queueDevId);
++
++	int chunks = 0;
++	while (queued < target_bytes && chunks < 8) {
++		callbackHandler(_queueBuf, _queueBufSize);
++		if (SDL_QueueAudio(_queueDevId, _queueBuf, _queueBufSize) != 0) {
++			warning("SST: SDL_QueueAudio failed: %s", SDL_GetError());
++			break;
++		}
++		queued += _queueBufSize;
++		chunks++;
++	}
++
++	/* Optional debug logging gated by SCUMM_AUDIO_QUEUE_DEBUG=1. */
++	static int dbg = -1;
++	if (dbg < 0) {
++		const char *e = getenv("SCUMM_AUDIO_QUEUE_DEBUG");
++		dbg = (e && e[0] == '1') ? 1 : 0;
++	}
++	if (dbg) {
++		static int n = 0;
++		if ((++n % 100) == 0) {
++			fprintf(stderr, "SST pump: queued=%u target=%u chunks_added=%d\n",
++			        queued, target_bytes, chunks);
++			fflush(stderr);
++		}
++	}
+ #endif
++}
++
++#endif

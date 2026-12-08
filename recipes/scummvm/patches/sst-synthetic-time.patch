@@ -1,0 +1,59 @@
+[EXPERIMENT] Optional synthetic-time slowdown for OSystem_SDL::getMillis().
+
+Compile-time gated on -DSST_GETMILLIS_SCALE. Runtime gated on env var
+SST_GETMILLIS_DIV (1 or unset = pass-through; >1 = divide elapsed time
+by that integer, so the engine perceives time passing slower).
+
+What this affects:
+- Everything that reads _system->getMillis(): palette cycling
+  (palManipulate), iMUSE timer ticks, cutscene pacing, animation timers,
+  scummvm's outer-loop pacing in waitForTimer.
+- Audio PLAYBACK rate is NOT affected — SDL audio callback runs in its
+  own thread driven by the audio device's real-wall-clock sample demand.
+  But iMUSE will schedule MIDI events at slowed rate (music plays in
+  slow-motion). For Indy3 FM-TOWNS this means scheduled music slows down
+  to match the game world; PCM playback speed is unchanged.
+
+The point: on slow HW, scummvm currently races the wall clock and loses;
+each rendered frame represents a chaotic mix of "this much real time has
+passed, this much palette cycling is owed, this much iMUSE event queue
+needs to drain." Slowing the synthetic clock makes the engine think
+less wall time passed per scummLoop call, so subsystems that opportunis-
+tically skip when "not enough time has passed" do less work per call.
+
+Anchor at first call so absolute time doesn't jump huge.
+
+NOT FOR COMMIT — diagnostic only.
+
+--- a/backends/platform/sdl/sdl.cpp
++++ b/backends/platform/sdl/sdl.cpp
+@@ -866,8 +866,29 @@
+ 	return createSdlMutexInternal();
+ }
+ 
++#ifdef SST_GETMILLIS_SCALE
++#include <stdio.h>
++#include <stdlib.h>
++#endif
++
+ uint32 OSystem_SDL::getMillis(bool skipRecord) {
+ 	uint32 millis = SDL_GetTicks();
++
++#ifdef SST_GETMILLIS_SCALE
++	{
++		static int sst_div = -1;
++		static uint32 sst_epoch = 0;
++		if (sst_div < 0) {
++			const char *e = getenv("SST_GETMILLIS_DIV");
++			sst_div = e ? atoi(e) : 1;
++			if (sst_div < 1) sst_div = 1;
++			sst_epoch = millis;
++			fprintf(stderr, "sst_getMillis: SST_GETMILLIS_DIV=%d epoch=%u\n", sst_div, sst_epoch);
++			fflush(stderr);
++		}
++		millis = sst_epoch + (millis - sst_epoch) / (uint32)sst_div;
++	}
++#endif
+ 
+ #ifdef ENABLE_EVENTRECORDER
+ 	g_eventRec.processMillis(millis, skipRecord);

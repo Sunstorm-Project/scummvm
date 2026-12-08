@@ -1,0 +1,128 @@
+[PROFILING-ONLY] Scoped timers in ScummEngine::waitForTimer's inner loop.
+
+Compile-time gated on -DSST_PROFILE_WFTLOOP. Brackets each call inside
+waitForTimer's spin loop (updateCD, parseEvents, updateScreenShakeEffect,
+towns_updateGfx, updateScreen, delayMillis), accumulating per-call totals
+and reporting every 100 invocations of waitForTimer.
+
+Background: prior profiling on real SS-4 found scummLoop only consumes
+~3% of wall time; the remaining ~97% is in waitForTimer's spin loop —
+this patch breaks that down to find the real hot spot.
+
+NOT FOR COMMIT — diagnostic only.
+
+--- a/engines/scumm/scumm.cpp
++++ b/engines/scumm/scumm.cpp
+@@ -1,3 +1,5 @@
++/* SST profiling: scoped timers around waitForTimer's inner loop. */
++#define FORBIDDEN_SYMBOL_ALLOW_ALL
+ /* ScummVM - Graphic Adventure Engine
+  *
+  * ScummVM is the legal property of its developers, whose names
+@@ -2798,7 +2800,17 @@
+ 
+ 	return Common::kNoError;
+ }
++
++
+ 
++#ifdef SST_PROFILE_WFTLOOP
++#include <stdio.h>
++#include <time.h>
++long long g_sst_t_cd = 0, g_sst_t_pe = 0, g_sst_t_shake = 0, g_sst_t_towns = 0,
++     g_sst_t_us = 0, g_sst_t_dly = 0, g_sst_t_total = 0;
++int  g_sst_iter = 0, g_sst_call = 0;
++#endif
++
+ void ScummEngine::waitForTimer(int quarterFrames, bool freezeMacGui) {
+ 	uint32 endTime, cur;
+ 	uint32 msecDelay = getIntegralTime(quarterFrames * (1000 / getTimerFrequency()));
+@@ -2816,34 +2828,85 @@
+ 	if (VAR_LAST_FRAME_BURN_TIME != 0xFF)
+ 		VAR(VAR_LAST_FRAME_BURN_TIME) = msecDelay;
+ 
++	{
++#ifdef SST_PROFILE_WFTLOOP
++		extern long long g_sst_t_cd, g_sst_t_pe, g_sst_t_shake, g_sst_t_towns,
++		            g_sst_t_us, g_sst_t_dly, g_sst_t_total;
++		extern int  g_sst_iter, g_sst_call;
++		struct timespec ts_a, ts_b, ts_call_a, ts_call_b;
++		clock_gettime(CLOCK_REALTIME, &ts_call_a);
++#endif
+ 	while (!shouldQuit()) {
++#ifdef SST_PROFILE_WFTLOOP
++		g_sst_iter++;
++		clock_gettime(CLOCK_REALTIME, &ts_a);
++#endif
+ 		_sound->updateCD(); // Loop CD Audio if needed
++#ifdef SST_PROFILE_WFTLOOP
++		clock_gettime(CLOCK_REALTIME, &ts_b);
++		g_sst_t_cd += (ts_b.tv_sec-ts_a.tv_sec)*1000000000LL + (ts_b.tv_nsec-ts_a.tv_nsec);
++		clock_gettime(CLOCK_REALTIME, &ts_a);
++#endif
+ 		parseEvents();
++#ifdef SST_PROFILE_WFTLOOP
++		clock_gettime(CLOCK_REALTIME, &ts_b);
++		g_sst_t_pe += (ts_b.tv_sec-ts_a.tv_sec)*1000000000LL + (ts_b.tv_nsec-ts_a.tv_nsec);
++		clock_gettime(CLOCK_REALTIME, &ts_a);
++#endif
+ 
+ 		updateScreenShakeEffect();
++#ifdef SST_PROFILE_WFTLOOP
++		clock_gettime(CLOCK_REALTIME, &ts_b);
++		g_sst_t_shake += (ts_b.tv_sec-ts_a.tv_sec)*1000000000LL + (ts_b.tv_nsec-ts_a.tv_nsec);
++		clock_gettime(CLOCK_REALTIME, &ts_a);
++#endif
+ 
+ #ifndef DISABLE_TOWNS_DUAL_LAYER_MODE
+ 		uint32 screenUpdateTimerStart = _system->getMillis();
+ 		towns_updateGfx();
+ #endif
++#ifdef SST_PROFILE_WFTLOOP
++		clock_gettime(CLOCK_REALTIME, &ts_b);
++		g_sst_t_towns += (ts_b.tv_sec-ts_a.tv_sec)*1000000000LL + (ts_b.tv_nsec-ts_a.tv_nsec);
++		clock_gettime(CLOCK_REALTIME, &ts_a);
++#endif
+ 
+ 		if (_macGui && !freezeMacGui)
+ 			_macGui->updateWindowManager();
+ 
+ 		_system->updateScreen();
++#ifdef SST_PROFILE_WFTLOOP
++		clock_gettime(CLOCK_REALTIME, &ts_b);
++		g_sst_t_us += (ts_b.tv_sec-ts_a.tv_sec)*1000000000LL + (ts_b.tv_nsec-ts_a.tv_nsec);
++		clock_gettime(CLOCK_REALTIME, &ts_a);
++#endif
+ 		cur = _system->getMillis();
+ 
+ #ifndef DISABLE_TOWNS_DUAL_LAYER_MODE
+-		// These measurements are used to determine whether the FM-Towns smooth scrolling is likely to fall behind and need to catch
+-		// up (becoming more sloppy than smooth). Calls to _system->updateScreen() can require way longer than a 60Hz tick, depending
+-		// on the hardware and the filter setting. In fact, these calls can take way over 100ms for some unfortunate configs.
+ 		_refreshDuration[_refreshArrayPos] = (int)(cur - screenUpdateTimerStart);
+ 		_refreshArrayPos = (_refreshArrayPos + 1) % ARRAYSIZE(_refreshDuration);
+ #endif
+ 		if (cur >= endTime)
+ 			break;
+ 		_system->delayMillis(MIN<uint32>(10, endTime - cur));
++#ifdef SST_PROFILE_WFTLOOP
++		clock_gettime(CLOCK_REALTIME, &ts_b);
++		g_sst_t_dly += (ts_b.tv_sec-ts_a.tv_sec)*1000000000LL + (ts_b.tv_nsec-ts_a.tv_nsec);
++#endif
+ 	}
++#ifdef SST_PROFILE_WFTLOOP
++		clock_gettime(CLOCK_REALTIME, &ts_call_b);
++		g_sst_t_total += (ts_call_b.tv_sec-ts_call_a.tv_sec)*1000000000LL + (ts_call_b.tv_nsec-ts_call_a.tv_nsec);
++		if (++g_sst_call == 100) {
++			fprintf(stderr, "wftloop: calls=100 iters=%d total=%lldms cd=%lldms pe=%lldms shake=%lldms towns=%lldms us=%lldms dly=%lldms\n",
++			        g_sst_iter, g_sst_t_total/1000000, g_sst_t_cd/1000000, g_sst_t_pe/1000000,
++			        g_sst_t_shake/1000000, g_sst_t_towns/1000000, g_sst_t_us/1000000, g_sst_t_dly/1000000);
++			fflush(stderr);
++			g_sst_iter = g_sst_call = 0;
++			g_sst_t_cd = g_sst_t_pe = g_sst_t_shake = g_sst_t_towns = g_sst_t_us = g_sst_t_dly = g_sst_t_total = 0;
++		}
++	}
++#endif
+ 
+ 	// Set the last wait time as the expected end time, which may be different
+ 	// from the actual time. This helps the main loop maintain consistent timing.

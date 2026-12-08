@@ -1,0 +1,48 @@
+--- a/backends/graphics/surfacesdl/surfacesdl-graphics.cpp
++++ b/backends/graphics/surfacesdl/surfacesdl-graphics.cpp
+@@ -3208,6 +3208,27 @@
+ 
+ SDL_Surface *SurfaceSdlGraphicsManager::SDL_SetVideoMode(int width, int height, int bpp, Uint32 flags) {
+ 	deinitializeRenderer();
++
++#if defined(SPARCFB_NATIVE_BACKEND) && SDL_VERSION_ATLEAST(2, 0, 0) && !SDL_VERSION_ATLEAST(3, 0, 0)
++	if (SDL_getenv("SPARCFB_MODE_FD")) {
++		// No window manager exists on this supervised framebuffer. A desktop-
++		// fullscreen window would force SDL's startup desktop size back over
++		// every game mode request. Use an undecorated physical-size window.
++		const char *dw = SDL_GetHint("SDL_SPARCFB_DISPLAY_WIDTH");
++		const char *dh = SDL_GetHint("SDL_SPARCFB_DISPLAY_HEIGHT");
++		const int displayW = dw ? SDL_atoi(dw) : width;
++		const int displayH = dh ? SDL_atoi(dh) : height;
++		if (displayW <= 0 || displayH <= 0) return nullptr;
++		_allowWindowSizeReset = true;
++		if (!createOrUpdateWindow(displayW, displayH, SDL_WINDOW_BORDERLESS) ||
++		    !SDL_GetWindowSurface(_window->getSDLWindow())) return nullptr;
++		getWindowSizeFromSdl(&_windowWidth, &_windowHeight);
++		handleResize(_windowWidth, _windowHeight);
++		// SDL_UpdateRects already presents dirty rectangles to the window
++		// surface. Keep a separate owned surface for normal unload/free.
++		return SDL_CreateRGBSurfaceWithFormat(0, width, height, 16, SDL_PIXELFORMAT_RGB565);
++	}
++#endif
+ 
+ 	uint32 createWindowFlags = SDL_WINDOW_RESIZABLE;
+ 	if ((flags & SDL_FULLSCREEN) != 0) {
+--- a/backends/platform/sdl/sdl-window.cpp
++++ b/backends/platform/sdl/sdl-window.cpp
+@@ -471,0 +472,4 @@
++#if defined(SPARCFB_NATIVE_BACKEND)
++		// A supervised framebuffer has no desktop window decorations.
++		&& !(SDL_getenv("SPARCFB_MODE_FD") && (flags & SDL_WINDOW_BORDERLESS))
++#endif
+--- a/backends/graphics/surfacesdl/surfacesdl-graphics.cpp
++++ b/backends/graphics/surfacesdl/surfacesdl-graphics.cpp
+@@ -1516 +1516 @@
+-			bool _sst_skip_blit = (_extraPixels == 0) && _sst_fmt_match;
++			bool _sst_skip_blit = !_overlayVisible && (_extraPixels == 0) && _sst_fmt_match;
+@@ -1526 +1526 @@
+-		if (_extraPixels == 0 && origSurf->format->format == _hwScreen->format->format) srcSurf = origSurf;
++		if (!_overlayVisible && _extraPixels == 0 && origSurf->format->format == _hwScreen->format->format) srcSurf = origSurf;
+@@ -1585 +1585 @@
+-				int _srcExtra = ((_extraPixels == 0) && (origSurf->format->format == _hwScreen->format->format)) ? 0 : _maxExtraPixels;
++				int _srcExtra = (!_overlayVisible && (_extraPixels == 0) && (origSurf->format->format == _hwScreen->format->format)) ? 0 : _maxExtraPixels;

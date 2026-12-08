@@ -1,0 +1,273 @@
+--- a/engines/kyra/sequence/sequences_darkmoon.cpp
++++ b/engines/kyra/sequence/sequences_darkmoon.cpp
+@@ -1659,11 +1659,15 @@
+ 		processDelayedPaletteFade();
+ 
+ 	} else {
+-		for (uint32 ct = 0; ct < end; ) {
+-			if (ct + 18 <= end)
++		while (!_vm->shouldQuit() && !_vm->skipFlag()) {
++			int32 remaining = static_cast<int32>(end - _system->getMillis());
++			if (remaining <= 0)
++				break;
++			if (remaining >= 18)
+ 				hScroll();
+-			ct = _system->getMillis();
+-			_vm->delay(MIN<uint32>(9, end - ct));
++			remaining = static_cast<int32>(end - _system->getMillis());
++			if (remaining > 0)
++				_vm->delay(MIN<uint32>(9, remaining));
+ 		}
+ 	}
+ }
+--- a/engines/kyra/sequence/sequences_hof.cpp
++++ b/engines/kyra/sequence/sequences_hof.cpp
+@@ -1764,19 +1764,15 @@
+ }
+ 
+ void SeqPlayer_HOF::delayTicks(uint32 ticks) {
+-	uint32 len = ticks * _tickLength / 1000;
+-	while (len && !_vm->shouldQuit() && !checkAbortPlayback()) {
+-		uint32 step = (len >= 10) ? 10 : len;
+-		_system->delayMillis(step);
+-		len -= step;
+-	}
++	delayUntil(_system->getMillis() + ticks * _tickLength / 1000);
+ }
+ 
+ void SeqPlayer_HOF::delayUntil(uint32 dest) {
+-	for (uint32 ct = _system->getMillis(); ct < dest && !_vm->shouldQuit() && !checkAbortPlayback(); ) {
+-		uint32 step = (dest - ct >= 10) ? 10 : (dest - ct);
+-		_system->delayMillis(step);
+-		ct = _system->getMillis();
++	while (!_vm->shouldQuit()) {
++		const int32 remaining = static_cast<int32>(dest - _system->getMillis());
++		if (remaining <= 0 || checkAbortPlayback())
++			break;
++		_system->delayMillis(MIN<uint32>(remaining, 10));
+ 	}
+ }
+ 
+--- a/engines/kyra/graphics/screen.cpp
++++ b/engines/kyra/graphics/screen.cpp
+@@ -3646,9 +3646,10 @@
+ 	uint8 *s = _pagePtrs[srcPage];
+ 	uint8 *d = _pagePtrs[dstPage];
+ 
++	uint32 deadline = _system->getMillis();
+ 	for (int i = 0; i < h; i++) {
+ 		int iH = i;
+-		uint32 end = _system->getMillis() + 3;
++		deadline += 3;
+ 		for (int ii = 0; ii < w; ii++) {
+ 			int sX = (x1 + wB[ii]);
+ 			int sY = (y1 + hB[iH]);
+@@ -3671,9 +3672,9 @@
+ 		if (!(i % 10))
+ 			updateScreen();
+ 
+-		uint32 cur = _system->getMillis();
+-		if (end > cur)
+-			_system->delayMillis(end - cur);
++		const int32 remaining = static_cast<int32>(deadline - _system->getMillis());
++		if (remaining > 0)
++			_system->delayMillis(static_cast<uint32>(remaining));
+ 	}
+ 
+ 	updateScreen();
+--- a/engines/kyra/engine/kyra_v1.cpp
++++ b/engines/kyra/engine/kyra_v1.cpp
+@@ -531,16 +531,9 @@
+ }
+ 
+ void KyraEngine_v1::delayUntil(uint32 timestamp, bool updateTimers, bool update, bool isMainLoop) {
+-	const uint32 curTime = _system->getMillis();
+-	if (curTime > timestamp)
+-		return;
+-
+-	uint32 del = timestamp - curTime;
+-	while (del && !shouldQuit()) {
+-		uint32 step = MIN<uint32>(del, _tickLength);
+-		delay(step, update, isMainLoop);
+-		del -= step;
+-	}
++	const int32 remaining = static_cast<int32>(timestamp - _system->getMillis());
++	if (remaining > 0)
++		delay(static_cast<uint32>(remaining), update, isMainLoop);
+ }
+ 
+ void KyraEngine_v1::delay(uint32 amount, bool update, bool isMainLoop) {
+--- a/engines/kyra/engine/kyra_rpg.cpp
++++ b/engines/kyra/engine/kyra_rpg.cpp
+@@ -378,9 +378,9 @@
+ }
+ 
+ void KyraRpgEngine::delayUntil(uint32 time, bool, bool doUpdate, bool isMainLoop) {
+-	uint32 curTime = _system->getMillis();
+-	if (time > curTime)
+-		delay(time - curTime, doUpdate, isMainLoop);
++	const int32 remaining = static_cast<int32>(time - _system->getMillis());
++	if (remaining > 0)
++		delay(static_cast<uint32>(remaining), doUpdate, isMainLoop);
+ }
+ 
+ int KyraRpgEngine::rollDice(int times, int pips, int inc) {
+--- a/engines/kyra/engine/kyra_v2.cpp
++++ b/engines/kyra/engine/kyra_v2.cpp
+@@ -191,9 +191,10 @@
+ 			updateInput();
+ 		}
+ 
+-		if (amount > 0)
+-			_system->delayMillis(amount > 10 ? 10 : amount);
+-	} while (!skipFlag() && _system->getMillis() < start + amount && !shouldQuit());
++		const int32 remaining = static_cast<int32>((start + amount) - _system->getMillis());
++		if (remaining > 0 && !skipFlag() && !shouldQuit())
++			_system->delayMillis(MIN<uint32>(remaining, 10));
++	} while (!skipFlag() && static_cast<int32>((start + amount) - _system->getMillis()) > 0 && !shouldQuit());
+ }
+ 
+ bool KyraEngine_v2::checkSpecialSceneExit(int num, int x, int y) {
+--- a/engines/kyra/engine/eobcommon.cpp
++++ b/engines/kyra/engine/eobcommon.cpp
+@@ -1936,11 +1936,15 @@
+ }
+ 
+ void EoBCoreEngine::delay(uint32 millis, bool, bool) {
++	const uint32 deadline = _system->getMillis() + millis;
+ 	while (millis && !shouldQuit() && !(_allowSkip && skipFlag())) {
+ 		updateInput();
+-		uint32 step = MIN<uint32>(millis, (_tickLength / 5));
+-		_system->delayMillis(step);
+-		millis -= step;
++		if (shouldQuit() || (_allowSkip && skipFlag()))
++			break;
++		const int32 remaining = static_cast<int32>(deadline - _system->getMillis());
++		if (remaining <= 0)
++			break;
++		_system->delayMillis(MIN<uint32>(remaining, _tickLength / 5));
+ 	}
+ }
+ 
+--- a/engines/kyra/engine/lol.cpp
++++ b/engines/kyra/engine/lol.cpp
+@@ -2070,15 +2070,18 @@
+ }
+ 
+ void LoLEngine::delay(uint32 millis, bool doUpdate, bool) {
++	const uint32 deadline = _system->getMillis() + millis;
+ 	while (millis && !shouldQuit()) {
+ 		if (doUpdate)
+ 			update();
+ 		else
+ 			updateInput();
+-
+-		uint32 step = MIN<uint32>(millis, _tickLength);
+-		_system->delayMillis(step);
+-		millis -= step;
++		if (shouldQuit())
++			break;
++		const int32 remaining = static_cast<int32>(deadline - _system->getMillis());
++		if (remaining <= 0)
++			break;
++		_system->delayMillis(MIN<uint32>(remaining, _tickLength));
+ 	}
+ }
+ 
+@@ -3324,7 +3327,7 @@
+ 
+ 	bool fin = false;
+ 
+-	while (!fin) {
++	while (!fin && !shouldQuit()) {
+ 		uint32 delayTimer = _system->getMillis() + _tickLength * frameDelay;
+ 
+ 		if (mov || callback)
+@@ -3350,7 +3353,8 @@
+ 			if (!pal1 || !pal2) {
+ 				if (del) {
+ 					delay(step);
+-					del -= step;
++					const int32 remaining = static_cast<int32>(delayTimer - _system->getMillis());
++					del = remaining > 0 ? static_cast<uint32>(remaining) : 0;
+ 				} else {
+ 					updateInput();
+ 				}
+@@ -3362,11 +3366,12 @@
+ 
+ 			if (del) {
+ 				delay(step);
+-				del -= step;
++				const int32 remaining = static_cast<int32>(delayTimer - _system->getMillis());
++				del = remaining > 0 ? static_cast<uint32>(remaining) : 0;
+ 			} else {
+ 				updateInput();
+ 			}
+-		} while (del);
++		} while (del && !shouldQuit());
+ 
+ 		if (!mov)
+ 			continue;
+--- a/engines/kyra/engine/kyra_lok.cpp
++++ b/engines/kyra/engine/kyra_lok.cpp
+@@ -530,14 +530,15 @@
+ 
+ void KyraEngine_LoK::delayUntil(uint32 timestamp, bool updateTimers, bool update, bool isMainLoop) {
+ 	uint32 ct = _system->getMillis();
+-	while (ct < timestamp && !shouldQuit()) {
++	while (static_cast<int32>(timestamp - ct) > 0 && !shouldQuit()) {
+ 		if (updateTimers)
+ 			_timer->update();
+ 
+ 		ct = skipFlag() ? ct + _tickLength : _system->getMillis();
+ 
+-		if (timestamp - ct >= 10)
+-			delay(10, update, isMainLoop);
++		const int32 remaining = static_cast<int32>(timestamp - ct);
++		if (remaining > 0)
++			delay(MIN<uint32>(remaining, 10), update, isMainLoop);
+ 	}
+ }
+ 
+@@ -564,8 +565,9 @@
+ 		if (_currentCharacter && _currentCharacter->sceneId == 210 && update)
+ 			updateKyragemFading();
+ 
+-		if (amount > 0 && !skipFlag() && !shouldQuit())
+-			_system->delayMillis(10);
++		const int32 remaining = static_cast<int32>((start + amount) - _system->getMillis());
++		if (remaining > 0 && !skipFlag() && !shouldQuit())
++			_system->delayMillis(MIN<uint32>(remaining, 10));
+ 
+ 		// FIXME: Major hackery to allow skipping the intro
+ 		if (_seqPlayerFlag) {
+@@ -582,7 +584,7 @@
+ 		if (skipFlag())
+ 			snd_stopVoice();
+ 		ct = skipFlag() ? ct + _tickLength : _system->getMillis();
+-	} while (ct < start + amount && !shouldQuit());
++	} while (static_cast<int32>((start + amount) - ct) > 0 && !shouldQuit());
+ }
+ 
+ bool KyraEngine_LoK::skipFlag() const {
+@@ -600,7 +602,7 @@
+ void KyraEngine_LoK::delayWithTicks(int ticks) {
+ 	uint32 nextTime = _system->getMillis() + ticks * _tickLength;
+ 
+-	while (_system->getMillis() < nextTime) {
++	while (static_cast<int32>(nextTime - _system->getMillis()) > 0) {
+ 		_sprites->updateSceneAnims();
+ 		_animator->updateAllObjectShapes();
+ 
+@@ -612,8 +614,9 @@
+ 		if (skipFlag())
+ 			break;
+ 
+-		if (nextTime - _system->getMillis() >= 10)
+-			delay(10);
++		const int32 remaining = static_cast<int32>(nextTime - _system->getMillis());
++		if (remaining > 0)
++			delay(MIN<uint32>(remaining, 10));
+ 	}
+ }
+ 

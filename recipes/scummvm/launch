@@ -1,0 +1,6 @@
+#!/bin/ksh
+# Machine-specific runtime selection is optional data for this user process.
+# No su/sudo, fixed account, password, or privileged shell is involved.
+set -e
+if test -r /opt/sst/etc/scummvm-runtime.sh; then . /opt/sst/etc/scummvm-runtime.sh; fi
+exec /opt/sst/bin/run-tcx-scummvm "$@"

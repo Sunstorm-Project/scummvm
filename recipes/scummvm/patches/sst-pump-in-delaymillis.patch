@@ -1,0 +1,15 @@
+--- a/backends/platform/sdl/sdl.cpp	2026-03-28 15:11:36
++++ b/backends/platform/sdl/sdl.cpp	2026-04-27 01:09:34
+@@ -877,6 +877,12 @@
+ }
+ 
+ void OSystem_SDL::delayMillis(uint msecs) {
++	/* SST: pump SDL audio queue from the main thread.  No-op unless
++	 * SCUMM_AUDIO_QUEUE=1 was set at startup.  Cost is ~10us when queue
++	 * is full, up to ~400us when refilling (8 chunks of mixer work). */
++	if (_mixerManager)
++		_mixerManager->pump();
++
+ #ifdef ENABLE_EVENTRECORDER
+ 	if (g_eventRec.processDelayMillis())
+ #endif

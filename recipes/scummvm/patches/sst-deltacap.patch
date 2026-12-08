@@ -1,0 +1,61 @@
+[EXPERIMENT] Optional cap on scummvm's per-tick `delta` (decouple-from-getMillis).
+
+Compile-time gated on -DSST_DELTACAP. Runtime gated on env var
+SST_DELTACAP_MAX (0 = disabled / pass-through; >0 = clamp `delta` to that
+value before passing to scummLoop()).
+
+Hypothesis: when render rate is very slow (~3 fps on real SS-4),
+yesterday's 1.5 → 4.7 fps win produced no perceptual gameplay difference
+because each rendered frame still showed the world advancing by the same
+script-driven `delta` (units of VAR_TIMER_NEXT). Capping `delta` makes
+the world advance LESS per scummLoop call, so each rendered frame
+represents a smaller world-step — possibly looking smoother.
+
+Audio thread is wall-clock-paced and unaffected — audio will desync
+relative to game world (acceptable for the experiment).
+
+Telemetry: every 100 scummLoop calls, prints
+`deltacap: 100 calls last_in=N last_out=N n_capped=N`.
+
+Note: this patch assumes sst-profile-scummloop.patch is also applied
+(that patch establishes FORBIDDEN_SYMBOL_ALLOW_ALL + <stdio.h> at top).
+
+NOT FOR COMMIT — diagnostic only.
+
+--- a/engines/scumm/scumm.cpp
++++ b/engines/scumm/scumm.cpp
+@@ -2773,6 +2773,34 @@
+ 
+ 		// Run the main loop
+ 		if (!isPaused()) {
++#ifdef SST_DELTACAP
++			{
++				static int sst_dc_max = -1;
++				static int sst_dc_calls = 0;
++				static int sst_dc_last_in = 0;
++				static int sst_dc_last_out = 0;
++				static int sst_dc_n_capped = 0;
++				if (sst_dc_max < 0) {
++					const char *e = getenv("SST_DELTACAP_MAX");
++					sst_dc_max = e ? atoi(e) : 0;
++					fprintf(stderr, "deltacap: SST_DELTACAP_MAX=%d (0=disabled)\n", sst_dc_max);
++					fflush(stderr);
++				}
++				sst_dc_last_in = delta;
++				if (sst_dc_max > 0 && delta > sst_dc_max) {
++					delta = sst_dc_max;
++					sst_dc_n_capped++;
++				}
++				sst_dc_last_out = delta;
++				if (++sst_dc_calls == 100) {
++					fprintf(stderr, "deltacap: 100 calls last_in=%d last_out=%d n_capped=%d\n",
++						sst_dc_last_in, sst_dc_last_out, sst_dc_n_capped);
++					fflush(stderr);
++					sst_dc_calls = 0;
++					sst_dc_n_capped = 0;
++				}
++			}
++#endif
+ 			scummLoop(delta);
+ 
+ 			// The Mac GUI is updated after the engine has had a

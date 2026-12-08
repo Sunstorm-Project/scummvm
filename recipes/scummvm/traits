@@ -1,0 +1,17 @@
+# Package traits — scummvm
+# Multi-engine adventure game interpreter; SDL2 rendering, audio mixing, large C++ codebase.
+workload_profileable=no
+loop_heavy=yes
+threads_self_managed=no
+alias_clean=no
+alignment_clean=yes
+strict_fp=no
+mp_candidate=no
+large_locality_sensitive=yes
+vis_beneficial=yes
+hot_paths=yes
+# compression intentionally unset (defaults to lzw → .pkg.Z).
+# Earlier compression=gz traded smaller artifact for an extra gunzip
+# step before pkgadd; Solaris 7 pkgadd handles compress'd .Z natively,
+# so manual installs and bare/recovery snapshots stay friction-free.
+expected_outputs=binary,data

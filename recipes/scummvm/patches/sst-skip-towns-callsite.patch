@@ -1,0 +1,31 @@
+[OPT] Skip towns_updateGfx + its getMillis() call when _townsScreen is null.
+
+For non-FM-TOWNS engines (Indy3 VGA, MI1, etc.), `_townsScreen` is null
+and `towns_updateGfx()` returns immediately at its first line. But the
+function call itself + the `_system->getMillis()` call right above it
+still cost ~8 ms per waitForTimer call (per wftloop telemetry). Wrap the
+two-statement block in `if (_townsScreen)` so it skips when not needed.
+
+The trailing `_refreshDuration[]` writes still execute (with `cur - 0`
+producing a huge value), but they're consumed only inside towns_updateGfx,
+which we now skip — so the garbage write is dead-store harmless.
+
+This is the surgical alternative to `-DDISABLE_TOWNS_DUAL_LAYER_MODE`,
+which was too broad (gates ~30 code paths across the SCUMM engine; some
+non-FM-TOWNS games — including INDY3ENG — go black-screen with that
+define since unrelated rendering paths get compiled out).
+
+--- a/engines/scumm/scumm.cpp
++++ b/engines/scumm/scumm.cpp
+@@ -2823,6 +2823,9 @@
+ 		updateScreenShakeEffect();
+ 
+ #ifndef DISABLE_TOWNS_DUAL_LAYER_MODE
+-		uint32 screenUpdateTimerStart = _system->getMillis();
+-		towns_updateGfx();
++		uint32 screenUpdateTimerStart = 0;
++		if (_townsScreen) {
++			screenUpdateTimerStart = _system->getMillis();
++			towns_updateGfx();
++		}
+ #endif

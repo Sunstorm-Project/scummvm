@@ -1,0 +1,54 @@
+--- a/audio/softsynth/fmtowns_pc98/towns_pc98_fmsynth.cpp	2026-04-27 08:43:15
++++ b/audio/softsynth/fmtowns_pc98/towns_pc98_fmsynth.cpp	2026-04-27 08:44:04
+@@ -19,10 +19,12 @@
+  *
+  */
+ 
++#define FORBIDDEN_SYMBOL_ALLOW_ALL
+ #include "audio/softsynth/fmtowns_pc98/towns_pc98_fmsynth.h"
+ #include "common/endian.h"
+ #include "common/textconsole.h"
+ #include "common/util.h"
++#include <stdlib.h>
+ 
+ class TownsPC98_FmSynthOperator {
+ public:
+@@ -1191,15 +1193,31 @@
+ 			// All rendering passes add their newly created samples on top of the currently buffered samples.
+ 			// So the buffer has to be cleared before the first pass...
+ 			memset(pos, 0, sizeof(int32) * (render << 1));
+-
+-			nextTick(pos, render);
+ 
+-			if (_ssg)
+-				_ssg->nextTick(pos, render);
+-#ifndef DISABLE_PC98_RHYTHM_CHANNEL
+-			if (_prc)
+-				_prc->nextTick(pos, render);
++			/* SST: diagnostic kill-switch.  If SST_DISABLE_FM_SYNTH=1 is set,
++			 * skip nextTick / SSG / percussion entirely; only nextTickEx (the
++			 * PCM digital path used for CD audio) runs.  The point is to
++			 * confirm whether the FM synth emulator is the ~100 ms wall-time
++			 * cost on slow hardware (110 MHz SPARC).  Bit-equivalent silence
++			 * out of the FM voices, but real silence, not "synth running and
++			 * emitting zero".  Audio quality changes only if FM voices were
++			 * supposed to be making sound.  */
++			static int sst_skip = -1;
++			if (sst_skip < 0) {
++				const char *e = getenv("SST_DISABLE_FM_SYNTH");
++				sst_skip = (e && e[0] == '1') ? 1 : 0;
++			}
++
++			if (!sst_skip) {
++				nextTick(pos, render);
++
++				if (_ssg)
++					_ssg->nextTick(pos, render);
++#ifndef DISABLE_PC98_RHYTHM_CHANNEL
++				if (_prc)
++					_prc->nextTick(pos, render);
+ #endif
++			}
+ 			nextTickEx(pos, render);
+ 		}
+ 
