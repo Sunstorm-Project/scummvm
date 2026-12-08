@@ -1,0 +1,149 @@
+[OPT] Fast inline RGB555 → RGB565 blit for FM-TOWNS engines.
+
+For Indy3-FM-TOWNS (and similar FM-TOWNS engines), `_screen` is RGB555 and
+`_tmpscreen` shares format with `_hwScreen` which is RGB565. SDL's generic
+SDL_BlitSurface format-conversion path costs ~134 ms/frame on the 85 MHz
+SPARCstation-4 — it does per-pixel function-call dispatch and format-info
+lookups. The per-rect blit loop alone is 48% of total internUpdateScreen
+time on real HW (per sst-profile-surface.patch measurements).
+
+The conversion itself is trivial: keep R/G/B fields, shift the high
+11 bits left by 1 to widen R+G into the RGB565 layout. ~5 ms instead of
+134 ms for the same 320x240 block.
+
+Detection: source/dest both 16-bit, source Gmask=0x03E0 (RGB555),
+dest Gmask=0x07E0 (RGB565). Falls through to SDL_BlitSurface for any
+other case (so MI1/MI2/etc with INDEX8 _hwScreen are unaffected).
+
+Applies AFTER Patch 7's sed (Patch 7 modifies the call site at line 1394
+to `_sst_skip_blit && !blitSurface(...)`). Hunk 2 targets the post-Patch-7
+text. Must apply BEFORE sst-profile-surface.patch in build.sh order.
+
+--- a/backends/graphics/surfacesdl/surfacesdl-graphics.cpp
++++ b/backends/graphics/surfacesdl/surfacesdl-graphics.cpp
+@@ -83,6 +83,116 @@
+ }
+ #endif
+ 
++/* SST: fast inline RGB555 → RGB565 blit. SDL's generic format-converting
++ * blit costs ~134 ms/frame on 85 MHz SPARC for 320x240 (FM-TOWNS source on
++ * RGB565 _hwScreen). This shortcut handles that exact case in ~5 ms via a
++ * per-pixel shift+mask. Falls through to SDL_BlitSurface for everything
++ * else. */
++static int g_sst_fast_n = 0, g_sst_slow_n = 0;
++#if SDL_VERSION_ATLEAST(2, 0, 0)
++static inline bool sst_fast_blit(SDL_Surface *src, const SDL_Rect *srcrect,
++                                 SDL_Surface *dst, SDL_Rect *dstrect) {
++	/* Fast INDEX8 → RGB565 via precomputed 256-entry LUT.
++	 * Indy3 (VGA), MI1, MI2, INDY4, Sam&Max, DOTT — all SCUMM games with
++	 * INDEX8 _screen and RGB565 _hwScreen hit this path. SDL's generic
++	 * blit does per-pixel palette lookup + RGB565 packing (~134 ms/frame
++	 * for 320x240 on 85 MHz SPARC). LUT path: ~3 ms/frame.
++	 * LUT is rebuilt only when src palette pointer changes. */
++	if (src->format->BitsPerPixel == 8 && dst->format->BitsPerPixel == 16 &&
++	    src->format->palette && dst->format->Gmask == 0x07E0) {
++		static const SDL_Palette *s_lut_pal = NULL;
++		static uint32 s_lut_pal_ver = 0;
++		static uint16 s_lut[256];
++		const SDL_Palette *pal = src->format->palette;
++		/* Cache by palette pointer + version. SDL_Palette keeps the colors
++		 * pointer stable across SDL_SetPaletteColors() calls (modifies in
++		 * place), but bumps `version` on every change. SCI updates palette
++		 * after our first call; pointer-only caching locked us on a stale
++		 * boot-time LUT. */
++		if (pal != s_lut_pal || pal->version != s_lut_pal_ver) {
++			int n = pal->ncolors > 256 ? 256 : pal->ncolors;
++			for (int i = 0; i < n; i++) {
++				const SDL_Color c = pal->colors[i];
++				s_lut[i] = (uint16)(((c.r & 0xF8) << 8) |
++				                    ((c.g & 0xFC) << 3) |
++				                    ((c.b & 0xF8) >> 3));
++			}
++			s_lut_pal = pal;
++			s_lut_pal_ver = pal->version;
++		}
++		int sx = srcrect ? srcrect->x : 0;
++		int sy = srcrect ? srcrect->y : 0;
++		int w  = srcrect ? srcrect->w : src->w;
++		int h  = srcrect ? srcrect->h : src->h;
++		int dx = dstrect ? dstrect->x : 0;
++		int dy = dstrect ? dstrect->y : 0;
++		int srcPitch = src->pitch;
++		int dstStride = dst->pitch >> 1;
++		const uint8 *sp = (const uint8 *)src->pixels + sy * srcPitch + sx;
++		uint16 *dp = (uint16 *)dst->pixels + dy * dstStride + dx;
++		for (int y = 0; y < h; y++) {
++			for (int x = 0; x < w; x++) {
++				dp[x] = s_lut[sp[x]];
++			}
++			sp += srcPitch;
++			dp += dstStride;
++		}
++		if (++g_sst_fast_n >= 100) {
++			warning("sst_blit: fast=%d slow=%d", g_sst_fast_n, g_sst_slow_n);
++			g_sst_fast_n = g_sst_slow_n = 0;
++		}
++		return true;
++	}
++	/* Fast RGB555 → RGB565 (FM-TOWNS engines): keep R/G/B fields, shift
++	 * high 11 bits left by 1. Falls through if not 16/16. */
++	if (src->format->BytesPerPixel == 2 && dst->format->BytesPerPixel == 2 &&
++	    src->format->Gmask == 0x03E0 && dst->format->Gmask == 0x07E0) {
++		int sx = srcrect ? srcrect->x : 0;
++		int sy = srcrect ? srcrect->y : 0;
++		int w  = srcrect ? srcrect->w : src->w;
++		int h  = srcrect ? srcrect->h : src->h;
++		int dx = dstrect ? dstrect->x : 0;
++		int dy = dstrect ? dstrect->y : 0;
++		int srcStride = src->pitch >> 1;
++		int dstStride = dst->pitch >> 1;
++		const uint16 *sp = (const uint16 *)src->pixels + sy * srcStride + sx;
++		uint16 *dp = (uint16 *)dst->pixels + dy * dstStride + dx;
++		for (int y = 0; y < h; y++) {
++			for (int x = 0; x < w; x++) {
++				uint16 p = sp[x];
++				dp[x] = ((p & 0x7FE0) << 1) | (p & 0x001F);
++			}
++			sp += srcStride;
++			dp += dstStride;
++		}
++		if (++g_sst_fast_n >= 100) {
++			warning("sst_blit: fast=%d slow=%d", g_sst_fast_n, g_sst_slow_n);
++			g_sst_fast_n = g_sst_slow_n = 0;
++		}
++		return true;
++	}
++	{
++		static int s_dumped = 0;
++		if (!s_dumped) {
++			warning("sst_fast_blit FALLBACK FIRST: src bpp=%d Rmask=%x Gmask=%x Bmask=%x palette=%p; dst bpp=%d Rmask=%x Gmask=%x Bmask=%x",
++				src->format->BitsPerPixel, src->format->Rmask, src->format->Gmask, src->format->Bmask,
++				(void*)src->format->palette,
++				dst->format->BitsPerPixel, dst->format->Rmask, dst->format->Gmask, dst->format->Bmask);
++			s_dumped = 1;
++		}
++	}
++	if (++g_sst_slow_n >= 100) {
++		warning("sst_blit: fast=%d slow=%d", g_sst_fast_n, g_sst_slow_n);
++		g_sst_fast_n = g_sst_slow_n = 0;
++	}
++	return blitSurface(src, srcrect, dst, dstrect);
++}
++#else
++static inline bool sst_fast_blit(SDL_Surface *src, SDL_Rect *srcrect,
++                                 SDL_Surface *dst, SDL_Rect *dstrect) {
++	return blitSurface(src, srcrect, dst, dstrect);
++}
++#endif
+ 
+ static bool lockSurface(SDL_Surface *surface) {
+ #if SDL_VERSION_ATLEAST(3, 0, 0)
+@@ -1395,7 +1429,7 @@
+ 			bool _sst_skip_blit = (_extraPixels == 0) && _sst_fmt_match;
+ 			if (!_sst_skip_blit) { dst.x += _maxExtraPixels; dst.y += _maxExtraPixels; }
+ 
+-			if (!_sst_skip_blit && !blitSurface(origSurf, r, srcSurf, &dst))
++			if (!_sst_skip_blit && !sst_fast_blit(origSurf, r, srcSurf, &dst))
+ 				error("SDL_BlitSurface failed: %s", SDL_GetError());
+ 		}
+ 

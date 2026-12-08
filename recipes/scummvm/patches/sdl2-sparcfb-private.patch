@@ -1,0 +1,517 @@
+--- SDL_sparcfb_video.c
++++ SDL_sparcfb_video.c
+@@ -15,14 +15,10 @@
+ #ifdef SDL_VIDEO_DRIVER_SPARCFB
+ 
+ #include "SDL_sparcfb_video.h"
++#include "SDL_sparcfb_text.h"
+ #include "SDL_sparcfb_input_geometry.h"
+ #include "SDL_sparcfb_dirty.h"
+-#include "SDL_sparcfb_nibble.h"
+-#include "SDL_sparcfb_scale2.h"
+-#include "SDL_sparcfb_text.h"
+-#include "tcx_mode_client.h"
+ #include "SDL_timer.h"
+-#include "SDL_hints.h"
+ #include "../SDL_sysvideo.h"
+ #include "../SDL_pixels_c.h"
+ #include "../../events/SDL_events_c.h"
+@@ -206,14 +202,27 @@
+  * ================================================================ */
+ 
+ #include "SDL_sparcfb_sunkeys.h"
++
+ #define SUN_SCANCODE_MAX 128
+ static SDL_Scancode sun_to_sdl[SUN_SCANCODE_MAX];
+ static int sun_map_initialized = 0;
+ 
+ static void build_sun_keymap(void)
+ {
++    int i;
++    for (i = 0; i < SUN_SCANCODE_MAX; i++) sun_to_sdl[i] = SDL_SCANCODE_UNKNOWN;
++
+     sparcfb_fill_sun_keymap(sun_to_sdl);
+-    sun_map_initialized=1;
++    /* Additional navigation from Solaris reset/us_5 and the live dump. */
++    sun_to_sdl[0x2C] = SDL_SCANCODE_INSERT;
++    sun_to_sdl[0x2D] = SDL_SCANCODE_KP_EQUALS;
++    sun_to_sdl[0x34] = SDL_SCANCODE_HOME;
++    sun_to_sdl[0x42] = SDL_SCANCODE_DELETE;
++    sun_to_sdl[0x4A] = SDL_SCANCODE_END;
++    sun_to_sdl[0x60] = SDL_SCANCODE_PAGEUP;
++    sun_to_sdl[0x7B] = SDL_SCANCODE_PAGEDOWN;
++
++    sun_map_initialized = 1;
+ }
+ 
+ /* ================================================================
+@@ -273,7 +282,7 @@
+     sparcfb_display_scale = env_val ? atoi(env_val) : DEFAULT_sparcfb_display_scale;
+ 
+     env_val = getenv("SPARCFB_FPS");
+-    sparcfb_show_fps = env_val && !strcmp(env_val, "1");  /* opt-in only */
++    sparcfb_show_fps = env_val ? atoi(env_val) : 1;  /* default ON for now */
+ 
+     if (sparcfb_viewport_w < 64) sparcfb_viewport_w = 64;
+     if (sparcfb_viewport_h < 48) sparcfb_viewport_h = 48;
+@@ -342,17 +351,6 @@
+     if (sparc_fb_init(&video_data->blit_ctx) < 0) {
+         if (!video_data->no_x11) XCloseDisplay(video_data->display);
+         return SDL_SetError("sparc_fb_init failed (cannot open /dev/fb?)");
+-    }
+-
+-    /* Establish Keen's supervised canvas before opening the audio device.
+-     * This reuses the early-mode ordering validated in the ScummVM work. */
+-    if (video_data->no_x11 && getenv("SPARCFB_EARLY_MODE")) {
+-        if (strcmp(getenv("SPARCFB_EARLY_MODE"), "640x480") ||
+-            !getenv("SPARCFB_MODE_FD") ||
+-            sparc_fb_set_mode(&video_data->blit_ctx, 640, 480) < 0) {
+-            sparc_fb_shutdown(&video_data->blit_ctx);
+-            return SDL_SetError("Supervised early 640x480 mode request failed");
+-        }
+     }
+ 
+     if (video_data->no_x11) {
+@@ -636,199 +634,6 @@
+  * Framebuffer — shadow buffer + sparc_fb_window_put to screen
+  * ================================================================ */
+ 
+-/* Return 1 when presented, 0 for ordinary RGB565 output, -1 on failure.
+- * The RAM mirror keeps the visible nibble intact during the full upload.
+- * This costs a framebuffer write per frame; it is not a speedup claim. */
+-/* Native EGA indices: retain two frame images in the low/high DAC nibbles. */
+-static int __attribute__((noinline)) SPARCFB_Index8NibblePresent(SDL_SunDGA_VideoData *vd, SDL_SunDGA_WindowData *wd, SDL_Window *window)
+-{
+-    const char *opt=getenv("SPARCFB_NIBBLE");
+-    SDL_Palette *live;
+-    unsigned char palette[768],*fb;
+-    int x,y,dup,ow,oh,high,scale=sparcfb_display_scale,dx,dy;
+-    size_t size;
+-    Uint32 stamp0=SDL_GetTicks(),stamp1,stamp2,stamp3,stamp4;int uploaded=0;
+-    if(!opt || strcmp(opt,"1") || !vd->no_x11 || !sparcfb_use_index8_get())return 0;
+-    if(!getenv("SPARCFB_MODE_FD"))return SDL_SetError("Indexed nibble output requires the guardian");
+-    live=window->surface?window->surface->format->palette:NULL;
+-    if(!live || live->ncolors<16)return SDL_SetError("Indexed nibble palette unavailable");
+-    for(y=0;y<wd->shadow_height;y++){
+-        const unsigned char *row=wd->shadow_pixels+y*wd->shadow_pitch;
+-        if(!sst_nibble_indices_valid(row,wd->shadow_width)){
+-            if(!wd->nibble_active)return 0;
+-            if(sst_tcx_request_mode(0xffffffffU,255,&ow,&oh))return SDL_SetError("Indexed nibble fallback failed");
+-            wd->nibble_active=0;wd->last_palette_version=0;return -2;
+-        }
+-    }
+-    stamp1=SDL_GetTicks();
+-    if(scale<1 || wd->shadow_width*scale>vd->blit_ctx.fb_width || wd->shadow_height*scale>vd->blit_ctx.fb_height)return SDL_SetError("Indexed nibble geometry exceeds mode");
+-    size=(size_t)vd->blit_ctx.fb_linebytes*vd->blit_ctx.fb_height;
+-    if(size>(size_t)vd->blit_ctx.fb_size)return SDL_SetError("Indexed nibble output exceeds framebuffer");
+-    if(wd->nibble_size!=size){SDL_free(wd->nibble_pixels);wd->nibble_pixels=SDL_calloc(1,size);wd->nibble_size=wd->nibble_pixels?size:0;wd->nibble_active=0;wd->last_palette_version=0;}
+-    if(!wd->nibble_pixels)return SDL_OutOfMemory();
+-    fb=sparc_fb_fb_ptr(&vd->blit_ctx);
+-    if(!fb)return SDL_SetError("Indexed nibble framebuffer unavailable");
+-    if(!wd->nibble_active){
+-        if(sst_tcx_request_mode(0xffffffffU,255,&ow,&oh))return SDL_SetError("Indexed nibble initialization failed");
+-        memset(wd->nibble_pixels,0,size);
+-        sparc_fb_ldd_copy(fb,vd->blit_ctx.fb_linebytes,wd->nibble_pixels,vd->blit_ctx.fb_linebytes,vd->blit_ctx.fb_width,vd->blit_ctx.fb_height);
+-        wd->nibble_high=1;wd->last_palette_version=0;
+-        if(sparcfb_show_fps)fprintf(stderr,"sparcfb: native INDEX8 two-nibble buffering active, mask=%s\n",getenv("SPARCFB_DIRECT_MASK")&&!strcmp(getenv("SPARCFB_DIRECT_MASK"),"1")?"supervised direct":"guardian");
+-    }
+-    if(!wd->nibble_active || wd->last_palette_version!=live->version){
+-        uploaded=1;
+-        memset(palette,0,sizeof(palette));
+-        for(x=0;x<16;x++){
+-            palette[3*x]=palette[3*(x<<4)]=live->colors[x].r;
+-            palette[3*x+1]=palette[3*(x<<4)+1]=live->colors[x].g;
+-            palette[3*x+2]=palette[3*(x<<4)+2]=live->colors[x].b;
+-        }
+-        if(sparc_fb_set_palette(&vd->blit_ctx,0,256,palette))return SDL_SetError("Indexed nibble palette failed");
+-        wd->last_palette_version=live->version;
+-    }
+-    stamp2=SDL_GetTicks();
+-    high=!wd->nibble_high;
+-    dx=(vd->blit_ctx.fb_width-wd->shadow_width*scale)/2;
+-    dy=(vd->blit_ctx.fb_height-wd->shadow_height*scale)/2;
+-    for(y=0;y<wd->shadow_height;y++){
+-        const unsigned char *src=wd->shadow_pixels+y*wd->shadow_pitch;
+-        unsigned char *dst=wd->nibble_pixels+(dy+y*scale)*vd->blit_ctx.fb_linebytes+dx;
+-        int run=-1;
+-        for(x=0;x<=wd->shadow_width;x+=8){
+-            int changed=0,sx,p,n=wd->shadow_width-x;
+-            if(n>8)n=8;
+-            if(n==8 && scale<=2){
+-                changed=sst_nibble_row8(dst+x*scale,src+x,scale,high);
+-
+-            }else for(p=0;p<n;p++){
+-                unsigned char next=sst_nibble_merge(dst[(x+p)*scale],src[x+p],high);
+-                if(next!=dst[(x+p)*scale]){changed=1;for(dup=0;dup<scale;dup++)for(sx=0;sx<scale;sx++)dst[dup*vd->blit_ctx.fb_linebytes+(x+p)*scale+sx]=next;}
+-            }
+-            if(changed && run<0)run=x;
+-            if((!changed || x+n==wd->shadow_width) && run>=0){
+-                int stop=changed?x+n:x;
+-                for(dup=1;dup<scale;dup++)memcpy(dst+dup*vd->blit_ctx.fb_linebytes+run*scale,dst+run*scale,(stop-run)*scale);
+-                sparc_fb_ldd_copy(fb+(dy+y*scale)*vd->blit_ctx.fb_linebytes+dx+run*scale,vd->blit_ctx.fb_linebytes,dst+run*scale,vd->blit_ctx.fb_linebytes,(stop-run)*scale,scale);
+-                run=-1;
+-            }
+-        }
+-    }
+-#if defined(__sparc__)
+-    __asm__ __volatile__("stbar" ::: "memory");
+-#endif
+-    stamp3=SDL_GetTicks();
+-    {
+-        if(getenv("SPARCFB_DIRECT_MASK") && vd->blit_ctx.have_dac){
+-            volatile unsigned int *dac=vd->blit_ctx.dac_base;
+-            unsigned int address=dac[0]&0xff000000U,check,mask=high?240:15;
+-            dac[0]=4U<<24;
+-#if defined(__sparc__)
+-            __asm__ __volatile__("stbar" ::: "memory");
+-#endif
+-            dac[2]=mask<<24;
+-#if defined(__sparc__)
+-            __asm__ __volatile__("stbar" ::: "memory");
+-#endif
+-            check=dac[2]>>24;dac[0]=address;
+-            if(check!=mask)return SDL_SetError("Indexed nibble direct-mask readback failed");
+-        }else if(sst_tcx_request_mode(0xffffffffU,high?240:15,&ow,&oh))return SDL_SetError("Indexed nibble swap failed");
+-    }
+-    stamp4=SDL_GetTicks();
+-    if(getenv("SST_KEEN_PROFILE")){
+-        static Uint32 start,validate,pal,build,flip,frames,uploads;
+-        if(!start)start=stamp0;validate+=stamp1-stamp0;pal+=stamp2-stamp1;build+=stamp3-stamp2;flip+=stamp4-stamp3;frames++;uploads+=uploaded;
+-        if(stamp4-start>=3000){fprintf(stderr,"nibble-cost: frames=%u validate=%u palette=%u build-upload=%u flip=%u palette-uploads=%u\n",frames,validate,pal,build,flip,uploads);start=stamp4;validate=pal=build=flip=frames=uploads=0;}
+-    }
+-    wd->nibble_high=high;wd->nibble_active=1;
+-    {
+-        static int captured;
+-        const char *path=getenv("SPARCFB_NIBBLE_CAPTURE");
+-        if(path && !captured && SDL_GetTicks()>=25000){
+-            SDL_Surface *image=SDL_CreateRGBSurface(0,vd->blit_ctx.fb_width,vd->blit_ctx.fb_height,8,0,0,0,0);
+-            unsigned int mismatch=0;SDL_Color colors[256];int mask=high?240:15;
+-            captured=1;
+-            for(y=0;y<wd->shadow_height;y++)for(x=0;x<wd->shadow_width;x++)for(dup=0;dup<scale;dup++){
+-                int sx;for(sx=0;sx<scale;sx++)if((fb[(dy+y*scale+dup)*vd->blit_ctx.fb_linebytes+dx+x*scale+sx]&mask)!=(wd->shadow_pixels[y*wd->shadow_pitch+x]<<(high?4:0)))mismatch++;
+-            }
+-            if(image){
+-                for(x=0;x<256;x++){colors[x]=live->colors[(x&mask)>>(high?4:0)];colors[x].a=255;}
+-                SDL_SetPaletteColors(image->format->palette,colors,0,256);
+-                for(y=0;y<image->h;y++)memcpy((unsigned char*)image->pixels+y*image->pitch,fb+y*vd->blit_ctx.fb_linebytes,image->w);
+-                if(SDL_SaveBMP(image,path))fprintf(stderr,"sparcfb: nibble readback save failed: %s\n",SDL_GetError());
+-                SDL_FreeSurface(image);
+-            }
+-            fprintf(stderr,"sparcfb: native nibble physical readback mask=%02x mismatches=%u\n",mask,mismatch);
+-        }
+-    }
+-    return 1;
+-}
+-
+-static int SPARCFB_NibblePresent(SDL_SunDGA_VideoData *vd, SDL_SunDGA_WindowData *wd)
+-{
+-    static unsigned char lut[65536]; static int initialized;
+-    const char *opt = getenv("SPARCFB_NIBBLE");
+-    int x,y,dx,dy,sx,sy,ow,oh,high,scale=sparcfb_display_scale;
+-    size_t size;
+-    unsigned char palette[768], *fb;
+-    if (!opt || strcmp(opt,"1") || !vd->no_x11 || sparcfb_use_index8_get()) return 0;
+-    if (!getenv("SPARCFB_MODE_FD")) return SDL_SetError("Nibble output requires the Keen guardian");
+-    if (!initialized) { sst_ega_lut(lut); initialized=1; }
+-    /* Validate the entire frame before touching palette or framebuffer. */
+-    for(y=0;y<wd->shadow_height;y++) {
+-        const unsigned short *row=(const unsigned short *)(wd->shadow_pixels+y*wd->shadow_pitch);
+-        for(x=0;x<wd->shadow_width;x++) if(lut[row[x]]==255) {
+-            if(wd->nibble_active) {
+-                if(sst_tcx_request_mode(0xffffffffU,255,&ow,&oh)) return SDL_SetError("Nibble fallback failed");
+-                wd->nibble_active=0;
+-            }
+-            return 0;
+-        }
+-    }
+-    if(scale<1 || wd->shadow_width*scale>vd->blit_ctx.fb_width || wd->shadow_height*scale>vd->blit_ctx.fb_height) return SDL_SetError("Nibble geometry exceeds selected mode");
+-    size=(size_t)vd->blit_ctx.fb_linebytes*vd->blit_ctx.fb_height;
+-    if(size>(size_t)vd->blit_ctx.fb_size) return SDL_SetError("Nibble output exceeds framebuffer");
+-    if(wd->nibble_size!=size) {
+-        SDL_free(wd->nibble_pixels); wd->nibble_pixels=SDL_calloc(1,size);
+-        wd->nibble_size=wd->nibble_pixels?size:0; wd->nibble_active=0;
+-    }
+-    if(!wd->nibble_pixels) return SDL_OutOfMemory();
+-    fb=sparc_fb_fb_ptr(&vd->blit_ctx);
+-    if(!wd->nibble_active) {
+-        /* Initial/fallback transitions are ordinary presentation, not atomic. */
+-        if(sst_tcx_request_mode(0xffffffffU,255,&ow,&oh)) return SDL_SetError("Nibble initialization failed");
+-        memset(wd->nibble_pixels,0,size);
+-        memset(palette,0,sizeof(palette));
+-        for(x=0;x<16;x++) {
+-            memcpy(palette+3*x,sst_ega[x],3);
+-            memcpy(palette+3*(x<<4),sst_ega[x],3);
+-        }
+-        sparc_fb_ldd_copy(fb,vd->blit_ctx.fb_linebytes,wd->nibble_pixels,vd->blit_ctx.fb_linebytes,vd->blit_ctx.fb_width,vd->blit_ctx.fb_height);
+-        if(sparc_fb_set_palette(&vd->blit_ctx,0,256,palette)) return SDL_SetError("Nibble palette failed");
+-        if(sst_tcx_request_mode(0xffffffffU,15,&ow,&oh)) return SDL_SetError("Nibble selection failed");
+-        wd->nibble_high=0; wd->nibble_active=1;
+-        if(sparcfb_show_fps)fprintf(stderr,"sparcfb: experimental EGA nibble buffering active\n");
+-    }
+-    high=!wd->nibble_high;
+-    dx=(vd->blit_ctx.fb_width-wd->shadow_width*scale)/2;
+-    dy=(vd->blit_ctx.fb_height-wd->shadow_height*scale)/2;
+-    for(y=0;y<wd->shadow_height;y++) {
+-        const unsigned short *row=(const unsigned short *)(wd->shadow_pixels+y*wd->shadow_pitch);
+-        for(sy=0;sy<scale;sy++) {
+-            unsigned char *dst=wd->nibble_pixels+(dy+y*scale+sy)*vd->blit_ctx.fb_linebytes+dx;
+-            for(x=0;x<wd->shadow_width;x++) for(sx=0;sx<scale;sx++) {
+-                *dst=sst_nibble_merge(*dst,lut[row[x]],high); dst++;
+-            }
+-        }
+-    }
+-    sparc_fb_ldd_copy(fb,vd->blit_ctx.fb_linebytes,wd->nibble_pixels,vd->blit_ctx.fb_linebytes,vd->blit_ctx.fb_width,vd->blit_ctx.fb_height);
+-#if defined(__sparc__)
+-    __asm__ __volatile__("stbar" ::: "memory");
+-#endif
+-    if(sst_tcx_request_mode(0xffffffffU,high?240:15,&ow,&oh)) return SDL_SetError("Nibble swap failed");
+-    wd->nibble_high=high;
+-    return 1;
+-}
+-
+ static int SPARCFB_CreateWindowFramebuffer(_THIS, SDL_Window *window,
+                                           Uint32 *format, void **pixels, int *pitch)
+ {
+@@ -842,11 +647,6 @@
+         if (sparc_fb_set_mode(&video_data->blit_ctx, viewport_width, viewport_height) < 0)
+             return SDL_SetError("TCX supervised mode request failed");
+         sparcfb_display_scale = 1;
+-        if(sparcfb_use_index8_get() && getenv("SPARCFB_INDEX8_DIRTY")){
+-            int sx=video_data->blit_ctx.fb_width/viewport_width;
+-            int sy=video_data->blit_ctx.fb_height/viewport_height;
+-            sparcfb_display_scale=sx<sy?sx:sy;if(sparcfb_display_scale<1)sparcfb_display_scale=1;
+-        }
+         sparcfb_viewport_w = viewport_width;
+         sparcfb_viewport_h = viewport_height;
+     }
+@@ -880,7 +680,6 @@
+     window_data->shadow_width = viewport_width;
+     window_data->shadow_height = viewport_height;
+     window_data->last_palette_version = 0;
+-    window_data->nibble_active = 0;
+ 
+     /* Blank the entire framebuffer once.  We only ever write a centered
+      * viewport region per frame, so anything outside (left/right/top/bottom
+@@ -896,15 +695,6 @@
+         }
+     }
+ 
+-    {
+-        const char *nibble=getenv("SPARCFB_NIBBLE");
+-        int capable=video_data->no_x11 && sparcfb_use_index8_get() && video_data->blit_ctx.have_blit &&
+-            (!nibble || strcmp(nibble,"1"));
+-        SDL_SetWindowData(window,"SST_TCX_SCROLL_CAPABLE",capable?(void*)1:NULL);
+-        SDL_SetWindowData(window,"SST_TCX_SOURCE_CAPABLE",
+-            video_data->no_x11 && sparcfb_use_index8_get() && getenv("SPARCFB_MODE_FD") &&
+-            (!nibble || strcmp(nibble,"1")) ? (void*)1:NULL);
+-    }
+     *pixels = window_data->shadow_pixels;
+     return 0;
+ }
+@@ -921,7 +711,6 @@
+     int viewport_width, viewport_height;
+     int dest_x, dest_y;
+     int row_index;
+-    SDL_Rect nibble_fallback;
+     struct timeval t_lut_start, t_lut_end, t_scale_end, t_blit_end;
+ 
+     if (!window_data || !window_data->shadow_pixels)
+@@ -1120,14 +909,6 @@
+         }
+     }
+ 
+-    {
+-        int result=SPARCFB_Index8NibblePresent(video_data,window_data,window);
+-        if(result==-2){nibble_fallback.x=nibble_fallback.y=0;nibble_fallback.w=window_data->shadow_width;nibble_fallback.h=window_data->shadow_height;rects=&nibble_fallback;numrects=1;}
+-        else if(result)return result<0?-1:0;
+-        result=SPARCFB_NibblePresent(video_data,window_data);
+-        if(result) return result<0?-1:0;
+-    }
+-
+     /* Push palette to BT458 DAC (no-X11) or X colormap (X11 path).
+      *
+      * RGB565 mode: 6×6×6 cube; static, but reprogram every frame because
+@@ -1137,10 +918,6 @@
+      *   to the cube if the surface palette isn't allocated yet. */
+     {
+         if (video_data->no_x11) {
+-            SDL_Palette *live_palette=(sparcfb_use_index8_get() && window->surface && window->surface->format)?window->surface->format->palette:NULL;
+-            int cached_palette=getenv("SPARCFB_INDEX8_DIRTY") && live_palette &&
+-                window_data->last_palette_version==live_palette->version;
+-            if(!cached_palette){
+             unsigned char palette_table[256 * 3];
+             int got_window_palette = 0;
+             if (sparcfb_use_index8_get() && window->surface &&
+@@ -1162,9 +939,7 @@
+             }
+             if (!got_window_palette)
+                 fill_cube_palette_rgb(palette_table);
+-            if(sparc_fb_set_palette(&video_data->blit_ctx, 0, 256, palette_table))return SDL_SetError("TCX palette upload failed");
+-            if(live_palette)window_data->last_palette_version=live_palette->version;
+-            }
++            sparc_fb_set_palette(&video_data->blit_ctx, 0, 256, palette_table);
+         } else {
+             /* X11 path: colormap is owned by X, program once — X manages
+              * restore on focus change. */
+@@ -1202,7 +977,7 @@
+         static unsigned char *scaled_buffer = NULL;
+         static int scaled_pitch = 0;
+         static int scaled_alloc_height = 0;
+-        int scale = (getenv("SPARCFB_MODE_FD") && !(sparcfb_use_index8_get() && getenv("SPARCFB_INDEX8_DIRTY"))) ? 1 : sparcfb_display_scale;
++        int scale = getenv("SPARCFB_MODE_FD") ? 1 : sparcfb_display_scale;
+         int scaled_width = viewport_width * scale;
+         int scaled_height = viewport_height * scale;
+         int scaled_needed_pitch = (scaled_width + 7) & ~7;
+@@ -1256,112 +1031,6 @@
+                 fprintf(stderr, "sparcfb GUI eligibility: noX=%d supervised=%d scale=%d index8=%d clip=%d rects=%d viewport=%dx%d\n",
+                     video_data->no_x11, getenv("SPARCFB_MODE_FD") != NULL,
+                     scale, index8_mode, bottom_clip, numrects, viewport_width, viewport_height);
+-        }
+-
+-        /* Native Keen indices follow the same dirty upload contract as
+-         * ScummVM: no color conversion, hashing or full-frame copy. */
+-        if(video_data->no_x11 && getenv("SPARCFB_MODE_FD") && index8_mode &&
+-           getenv("SPARCFB_INDEX8_DIRTY") && bottom_clip==0 && rects && numrects>0){
+-            unsigned char *fb=sparc_fb_fb_ptr(&video_data->blit_ctx);int i;
+-            SDL_Rect bounds={0,0,viewport_width,viewport_height};
+-            const unsigned char *indexPixels=window_data->shadow_pixels;
+-            int indexPitch=window_data->shadow_pitch;
+-            SDL_Surface *sourceFrame=SDL_GetWindowData(window,"SST_TCX_SOURCE");
+-            int externalSource=sourceFrame && sourceFrame->pixels;
+-
+-            static int direct2=-1,directBlit2=-1;
+-            static int costTrace=-1;static Uint64 scrollCost,scaleCost,writeCost;static Uint32 costFrames,costStart;
+-            Uint64 phaseStart;
+-            if(direct2<0){const char *v=getenv("SPARCFB_INDEX8_DIRECT2");direct2=v && !strcmp(v,"1");}
+-            if(directBlit2<0){const char *v=getenv("SPARCFB_INDEX8_BLIT2");directBlit2=v && !strcmp(v,"1");}
+-            if(costTrace<0)costTrace=getenv("SPARCFB_COST_TRACE")!=NULL;
+-            phaseStart=costTrace?SDL_GetPerformanceCounter():0;
+-
+-            if(!fb)return SDL_SetError("TCX framebuffer unavailable");
+-            if(externalSource){
+-                if(sourceFrame->w!=viewport_width || sourceFrame->h!=viewport_height ||
+-                   !sourceFrame->format || sourceFrame->format->BytesPerPixel!=1 || sourceFrame->pitch<viewport_width)
+-                    return SDL_SetError("Invalid external INDEX8 frame");
+-                indexPixels=sourceFrame->pixels;indexPitch=sourceFrame->pitch;
+-            }
+-
+-            {
+-                int *delta=SDL_GetWindowData(window,"SST_TCX_SCROLL");
+-                if(delta && (delta[0] || delta[1])){
+-                    int mx=delta[0],my=delta[1];
+-                    delta[0]=delta[1]=0;
+-                    if(externalSource){nibble_fallback=bounds;rects=&nibble_fallback;numrects=1;}
+-                    else if(SDL_GetWindowData(window,"SST_TCX_SCROLL_CAPABLE") && mx>-viewport_width && mx<viewport_width && my>-viewport_height && my<viewport_height){
+-                        mx*=scale;my*=scale;
+-                        sparc_fb_fb_copy(&video_data->blit_ctx,
+-                            dest_x+(mx<0?-mx:0),dest_y+(my<0?-my:0),
+-                            dest_x+(mx>0?mx:0),dest_y+(my>0?my:0),
+-                            scaled_width-abs(mx),scaled_height-abs(my));
+-#if defined(__sparc__)
+-                        __asm__ __volatile__("stbar" ::: "memory");
+-#endif
+-                    }else{nibble_fallback=bounds;rects=&nibble_fallback;numrects=1;}
+-                }
+-            }
+-            if(costTrace)scrollCost+=SDL_GetPerformanceCounter()-phaseStart;
+-            for(i=0;i<numrects;i++){SDL_Rect r;if(!SDL_IntersectRect(&bounds,&rects[i],&r))continue;
+-                if(scale==1){
+-                    sparc_fb_ldd_copy(fb+(dest_y+r.y)*video_data->blit_ctx.fb_linebytes+dest_x+r.x,
+-                        video_data->blit_ctx.fb_linebytes,indexPixels+r.y*indexPitch+r.x,
+-                        indexPitch,r.w,r.h);
+-                }else{
+-                    int y,x,dup;
+-                    if(costTrace)phaseStart=SDL_GetPerformanceCounter();
+-                    if(scale==2 && direct2){
+-                        unsigned offset=(dest_y+r.y*2)*video_data->blit_ctx.fb_linebytes+dest_x+r.x*2;
+-                        int uploaded=0;
+-                        if(directBlit2 && video_data->blit_ctx.have_blit)
+-                            uploaded=sst_index8_scale2_upload_blit(fb+offset,video_data->blit_ctx.fb_linebytes,
+-                                (volatile unsigned char*)video_data->blit_ctx.blit_base,offset,indexPixels+r.y*indexPitch+r.x,indexPitch,r.w,r.h);
+-                        if(!uploaded)uploaded=sst_index8_scale2_upload(fb+offset,video_data->blit_ctx.fb_linebytes,
+-                            indexPixels+r.y*indexPitch+r.x,indexPitch,r.w,r.h);
+-                        if(uploaded){
+-                            if(costTrace)writeCost+=SDL_GetPerformanceCounter()-phaseStart;
+-                            continue;
+-                        }
+-                    }
+-                    /* Reuse ScummVM sparcfb-graphics-noX's dirty-span
+-                     * scale-in-RAM, duplicate-row, then ldd-copy pipeline. */
+-                    for(y=r.y;y<r.y+r.h;y++){
+-                        const unsigned char *src=indexPixels+y*indexPitch+r.x;
+-                        unsigned char *dst=scaled_buffer+y*scale*scaled_pitch+r.x*scale;
+-                        if(scale==2){sst_index8_scale2(dst,src,r.w);}
+-                        else{for(x=0;x<r.w;x++){unsigned char v=*src++;for(dup=0;dup<scale;dup++)*dst++=v;}}
+-                        for(dup=1;dup<scale;dup++)memcpy(scaled_buffer+(y*scale+dup)*scaled_pitch+r.x*scale,
+-                            scaled_buffer+y*scale*scaled_pitch+r.x*scale,r.w*scale);
+-                    }
+-                    if(costTrace){Uint64 now=SDL_GetPerformanceCounter();scaleCost+=now-phaseStart;phaseStart=now;}
+-                    sparc_fb_ldd_copy(fb+(dest_y+r.y*scale)*video_data->blit_ctx.fb_linebytes+dest_x+r.x*scale,
+-                        video_data->blit_ctx.fb_linebytes,scaled_buffer+r.y*scale*scaled_pitch+r.x*scale,
+-                        scaled_pitch,r.w*scale,r.h*scale);
+-                    if(costTrace)writeCost+=SDL_GetPerformanceCounter()-phaseStart;
+-                }
+-            }
+-            if(costTrace){Uint32 now=SDL_GetTicks();if(!costStart)costStart=now;costFrames++;
+-                if(now-costStart>=3000){double ms=1000.0/SDL_GetPerformanceFrequency();
+-                    fprintf(stderr,"sparcfb-present-cost: scroll=%.2f scale=%.2f upload=%.2f ms/update (%u updates)\n",scrollCost*ms/costFrames,scaleCost*ms/costFrames,writeCost*ms/costFrames,costFrames);
+-                    scrollCost=scaleCost=writeCost=0;costFrames=0;costStart=now;
+-                }
+-            }
+-            {
+-                static int captured;const char *path=getenv("SPARCFB_INDEX8_VERIFY");
+-                if(path && !captured && SDL_GetTicks()>=25000){
+-                    SDL_Surface *image=SDL_CreateRGBSurface(0,video_data->blit_ctx.fb_width,video_data->blit_ctx.fb_height,8,0,0,0,0);
+-                    unsigned int mismatch=0;int y,x,sy,sx;captured=1;
+-                    for(y=0;y<viewport_height;y++)for(x=0;x<viewport_width;x++)for(sy=0;sy<scale;sy++)for(sx=0;sx<scale;sx++)
+-                        if(fb[(dest_y+y*scale+sy)*video_data->blit_ctx.fb_linebytes+dest_x+x*scale+sx]!=indexPixels[y*indexPitch+x])mismatch++;
+-                    if(image){SDL_Palette *p=window->surface->format->palette;SDL_SetPaletteColors(image->format->palette,p->colors,0,p->ncolors);
+-                        for(y=0;y<image->h;y++)memcpy((unsigned char*)image->pixels+y*image->pitch,fb+y*video_data->blit_ctx.fb_linebytes,image->w);
+-                        SDL_SaveBMP(image,path);SDL_FreeSurface(image);}
+-                    fprintf(stderr,"sparcfb: INDEX8 physical readback mismatches=%u BLIT-scroll=%d\n",mismatch,SDL_GetWindowData(window,"SST_TCX_SCROLL_CAPABLE")!=NULL);
+-                }
+-            }
+-            gettimeofday(&t_blit_end,NULL);t_lut_end=t_scale_end=t_lut_start;goto present_done;
+         }
+ 
+         /* SDL's rects include the old and new cursor bounds. At1x in a
+@@ -1815,10 +1484,6 @@
+ static void SPARCFB_DestroyWindowFramebuffer(_THIS, SDL_Window *window)
+ {
+     SDL_SunDGA_WindowData *window_data = window->driverdata;
+-    if (window_data && window_data->nibble_pixels) {
+-        SDL_free(window_data->nibble_pixels); window_data->nibble_pixels=NULL;
+-        window_data->nibble_size=0; window_data->nibble_active=0;
+-    }
+     if (window_data && window_data->shadow_pixels) {
+         SDL_free(window_data->shadow_pixels);
+         window_data->shadow_pixels = NULL;
+@@ -1896,7 +1561,7 @@
+ 
+         if (debug_keys < 0) {
+             const char *e = getenv("SPARCFB_DEBUG_KEYS");
+-            debug_keys = (e && !strcmp(e, "1")) ? 1 : 0;
++            debug_keys = (e && e[0] == '1') ? 1 : 0;
+         }
+ 
+         if (!video_data->input_ctx) return;
+@@ -1912,8 +1577,8 @@
+                     SDL_SendKeyboardKey(
+                         ev.type == SPARC_INPUT_EV_KEY_DOWN ? SDL_PRESSED : SDL_RELEASED, sc);
+                     if (ev.type == SPARC_INPUT_EV_KEY_DOWN && SDL_IsTextInputActive()) {
+-                        int c=sparcfb_ascii_text(sc,SDL_GetKeyFromScancode(sc),SDL_GetModState());
+-                        if(c){char text[2];text[0]=(char)c;text[1]=0;SDL_SendKeyboardText(text);}
++                        int c = sparcfb_ascii_text(sc, SDL_GetKeyFromScancode(sc), SDL_GetModState());
++                        if (c) { char text[2]; text[0] = (char)c; text[1] = 0; SDL_SendKeyboardText(text); }
+                     }
+                     if (debug_keys) {
+                         fprintf(stderr, "sparcfb: mapped sun_keycode=0x%02x -> SDL_Scancode=%d (%s)\n",
+@@ -1934,7 +1599,7 @@
+                     static int sm_debug = -1;
+                     if (sm_debug < 0) {
+                         const char *e = getenv("SPARCFB_DEBUG_MOUSE");
+-                        sm_debug = (e && !strcmp(e, "1")) ? 1 : 0;
++                        sm_debug = (e && e[0] == '1') ? 1 : 0;
+                     }
+                     if (sm_debug) {
+                         static int sm_n = 0;

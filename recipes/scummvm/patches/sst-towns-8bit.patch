@@ -1,0 +1,22 @@
+--- a/engines/scumm/scumm.cpp	2026-03-28 15:11:39
++++ b/engines/scumm/scumm.cpp
+@@ -1444,11 +1444,17 @@
+ 			screenHeight *= _textSurfaceMultiplier;
+ 		}
+ 
+-		if (_game.features & GF_16BIT_COLOR
++		/* SST: v3 FM-TOWNS games (Indy3, LOOM, MI1) have a working 8-bit
++		 * code path (towns_drawStripToScreen 8-bit branch).  Use it: the
++		 * sparcfb native backend writes 8-bit indices to the BT458 RAMDAC
++		 * and cannot consume 16-bit pixels. */
++		bool sst_force_8bit_towns = (_game.platform == Common::kPlatformFMTowns
++		                              && _game.version == 3);
++		if ((_game.features & GF_16BIT_COLOR
+ #ifndef DISABLE_TOWNS_DUAL_LAYER_MODE
+ 			|| _game.platform == Common::kPlatformFMTowns
+ #endif
+-			) {
++			) && !sst_force_8bit_towns) {
+ #ifdef USE_RGB_COLOR
+ 			_outputPixelFormat = Graphics::PixelFormat(2, 5, 5, 5, 0, 10, 5, 0, 0);
+ 

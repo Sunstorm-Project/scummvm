@@ -1,0 +1,131 @@
+--- a/engines/sci/engine/object.h
++++ b/engines/sci/engine/object.h
+@@ -29,6 +29,8 @@
+ #include "sci/engine/vm_types.h"	// for reg_t
+ #include "sci/util.h"
+ #include "sci/version.h"
++
++#include "sci/engine/sst-selector-index-cache.h"
+ 
+ namespace Sci {
+ 
+@@ -92,6 +94,7 @@
+ 		_offset = other._offset;
+ 		_pos = other._pos;
+ 		_baseVars = other._baseVars;
++		_selectorIndexCache.clear();
+ 
+ #ifdef ENABLE_SCI32
+ 		if (getSciVersion() == SCI_VERSION_3) {
+@@ -286,6 +289,7 @@
+ 		_baseObj = obj ? obj->_baseObj : SciSpan<const byte>();
+ 		_baseMethod = obj ? obj->_baseMethod : Common::Array<uint32>();
+ 		_baseVars = obj ? obj->_baseVars : Common::Array<uint16>();
++		_selectorIndexCache.clear();
+ #ifdef ENABLE_SCI32
+ 		if (getSciVersion() == SCI_VERSION_3) {
+ 			_mustSetViewVisible = obj ? obj->_mustSetViewVisible : Common::Array<bool>();
+@@ -328,6 +332,7 @@
+ 	 * number.
+ 	 */
+ 	Common::Array<uint16> _baseVars;
++	mutable SSTSelectorIndexCache _selectorIndexCache;
+ 
+ 	/**
+ 	 * A lookup table from a method index to its corresponding selector number
+--- a/engines/sci/engine/object.cpp
++++ b/engines/sci/engine/object.cpp
+@@ -20,6 +20,7 @@
+  */
+ 
+ 
++#include "common/config-manager.h"
+ #include "sci/engine/kernel.h"
+ #include "sci/engine/object.h"
+ #include "sci/engine/script.h"
+@@ -33,6 +34,7 @@
+ extern bool relocateBlock(Common::Array<reg_t> &block, int block_location, SegmentId segment, int location, uint32 heapOffset);
+ 
+ void Object::init(const Script &owner, reg_t obj_pos, bool initVariables) {
++	_selectorIndexCache.clear();
+ 	const SciSpan<const byte> buf = owner.getSpan(0);
+ 	const SciSpan<const byte> data = owner.getSpan(obj_pos.getOffset());
+ 	_baseObj = data;
+@@ -175,27 +177,38 @@
+ }
+ 
+ int Object::locateVarSelector(SegManager *segMan, Selector slc) const {
+-	const Common::Array<uint16> *buf;
+-	uint varCount;
+-
+-#ifdef ENABLE_SCI32
+-	if (getSciVersion() == SCI_VERSION_3) {
+-		buf = &_baseVars;
+-		varCount = getVarCount();
+-	} else {
+-#else
+-	{
+-#endif
+-		const Object *obj = getClass(segMan);
+-		buf = &obj->_baseVars;
+-		varCount = obj->getVarCount();
+-	}
+-
+-	for (uint i = 0; i < varCount; i++)
+-		if ((*buf)[i] == slc) // Found it?
+-			return i; // report success
+-
+-	return -1; // Failed
++	const Object *owner;
++#ifdef ENABLE_SCI32
++	if (getSciVersion() == SCI_VERSION_3)
++		owner = this;
++	else
++#endif
++		owner = getClass(segMan);
++	const Common::Array<uint16> &vars = owner->_baseVars;
++	const uint count = owner->getVarCount();
++	static const bool enabled = ConfMan.hasKey("sst_sci_selector_cache") && ConfMan.getBool("sst_sci_selector_cache");
++	static const bool verify = ConfMan.hasKey("sst_sci_selector_verify") && ConfMan.getBool("sst_sci_selector_verify");
++	static const bool stats = ConfMan.hasKey("sst_sci_selector_stats") && ConfMan.getBool("sst_sci_selector_stats");
++	static unsigned long calls = 0, hits = 0;
++	int index = -1;
++	const bool hit = enabled && owner->_selectorIndexCache.find(slc, index);
++	if (!hit || verify) {
++		int scanned = -1;
++		for (uint i = 0; i < count; ++i) {
++			if (vars[i] == slc) { scanned = i; break; }
++		}
++		if (hit && index != scanned)
++			error("SCI selector cache mismatch: selector %d cached %d scanned %d", slc, index, scanned);
++		index = scanned;
++		if (enabled) owner->_selectorIndexCache.store(slc, index);
++	}
++	if (stats) {
++		++calls;
++		if (hit) ++hits;
++		if ((calls & 262143UL) == 0)
++			warning("SST SCI selector lookups=%lu hits=%lu cache=%d verify=%d", calls, hits, enabled, verify);
++	}
++	return index;
+ }
+ 
+ bool Object::relocateSci0Sci21(SegmentId segment, int location, uint32 heapOffset) {
+@@ -377,6 +390,7 @@
+ }
+ 
+ void Object::initSelectorsSci3(const SciSpan<const byte> &buf, const bool initVariables) {
++	_selectorIndexCache.clear();
+ 	enum {
+ 		kObjectHeaderSize = 16,
+ 		kSelectorBankSize = 256,
+--- a/engines/sci/engine/savegame.cpp
++++ b/engines/sci/engine/savegame.cpp
+@@ -469,6 +469,7 @@
+ }
+ 
+ void Object::saveLoadWithSerializer(Common::Serializer &s) {
++	if (s.isLoading()) _selectorIndexCache.clear();
+ 	s.syncAsSint32LE(_isFreed);
+ 	syncWithSerializer(s, _pos);
+ 	s.syncAsSint32LE(_methodCount);		// that's actually a uint16

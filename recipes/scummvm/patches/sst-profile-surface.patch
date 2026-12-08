@@ -1,0 +1,98 @@
+[PROFILING-ONLY] Per-section timers in SurfaceSdlGraphicsManager::internUpdateScreen.
+
+Compile-time gated on -DSST_PROFILE_SURFACE. Uses SDL_GetTicks (already in
+scope, 1ms resolution) and warning() (scummvm's logger) since this file
+does not have FORBIDDEN_SYMBOL_ALLOW_ALL and so cannot use fprintf/stderr.
+
+Phases bracketed:
+- blits  : per-rect SDL_BlitSurface origSurf → srcSurf (Loop A)
+- scale  : per-rect scaler call srcSurf → _hwScreen (Loop B)
+- post   : drawMouse, focus rect, dirty-rect cleanup
+- present: updateScreen(rects) → SDL_UpdateRects → bypass → sparcfb
+
+Reports every 100 internUpdateScreen calls:
+  surface: calls=100 rects=N total=Tms blits=Bms scale=Sms post=Oms present=Pms
+
+NOT FOR COMMIT — diagnostic only.
+
+--- a/backends/graphics/surfacesdl/surfacesdl-graphics.cpp
++++ b/backends/graphics/surfacesdl/surfacesdl-graphics.cpp
+@@ -1212,6 +1212,12 @@
+ 	SDL_UpdateRects(_hwScreen, actualDirtyRects, dirtyRectList);
+ }
+ 
++#ifdef SST_PROFILE_SURFACE
++static uint32 g_sst_sf_total = 0, g_sst_sf_blits = 0, g_sst_sf_scale = 0,
++              g_sst_sf_post  = 0, g_sst_sf_present = 0;
++static int    g_sst_sf_calls = 0, g_sst_sf_rects = 0;
++#endif
++
+ void SurfaceSdlGraphicsManager::internUpdateScreen() {
+ 	SDL_Surface *srcSurf, *origSurf;
+ 	int height, width;
+@@ -1382,6 +1388,11 @@
+ 	bool doPresent = false;
+ #endif
+ 	if (actualDirtyRects > 0 || _cursorNeedsRedraw) {
++#ifdef SST_PROFILE_SURFACE
++		uint32 sst_t0, sst_t1, sst_t2, sst_t3, sst_t4;
++		sst_t0 = SDL_GetTicks();
++		g_sst_sf_rects += actualDirtyRects;
++#endif
+ 		SDL_Rect *r;
+ 		SDL_Rect dst;
+ 		uint32 bpp, srcPitch, dstPitch;
+@@ -1394,6 +1405,9 @@
+ 			if (!blitSurface(origSurf, r, srcSurf, &dst))
+ 				error("SDL_BlitSurface failed: %s", SDL_GetError());
+ 		}
++#ifdef SST_PROFILE_SURFACE
++		sst_t1 = SDL_GetTicks();
++#endif
+ 
+ 		SDL_LockSurface(srcSurf);
+ 		SDL_LockSurface(_hwScreen);
+@@ -1469,6 +1483,9 @@
+ 		}
+ 		SDL_UnlockSurface(srcSurf);
+ 		SDL_UnlockSurface(_hwScreen);
++#ifdef SST_PROFILE_SURFACE
++		sst_t2 = SDL_GetTicks();
++#endif
+ 
+ 		// Readjust the dirty rect list in case we are doing a full update.
+ 		// This is necessary if shaking is active.
+@@ -1574,14 +1591,33 @@
+ 		}
+ #endif
+ 
++#ifdef SST_PROFILE_SURFACE
++		sst_t3 = SDL_GetTicks();
++#endif
+ 		// Finally, blit all our changes to the screen
+ 		if (!_displayDisabled) {
+ 			updateScreen(_dirtyRectList, actualDirtyRects);
+ #if SDL_VERSION_ATLEAST(2, 0, 0)
+ 			doPresent = true;
+ #endif
+ 		}
++#ifdef SST_PROFILE_SURFACE
++		sst_t4 = SDL_GetTicks();
++		g_sst_sf_blits   += sst_t1 - sst_t0;
++		g_sst_sf_scale   += sst_t2 - sst_t1;
++		g_sst_sf_post    += sst_t3 - sst_t2;
++		g_sst_sf_present += sst_t4 - sst_t3;
++		g_sst_sf_total   += sst_t4 - sst_t0;
++		if (++g_sst_sf_calls >= 100) {
++			warning("surface: calls=%d rects=%d total=%ums blits=%ums scale=%ums post=%ums present=%ums",
++				g_sst_sf_calls, g_sst_sf_rects, g_sst_sf_total,
++				g_sst_sf_blits, g_sst_sf_scale, g_sst_sf_post, g_sst_sf_present);
++			g_sst_sf_calls = g_sst_sf_rects = 0;
++			g_sst_sf_total = g_sst_sf_blits = g_sst_sf_scale = 0;
++			g_sst_sf_post  = g_sst_sf_present = 0;
++		}
++#endif
+ 	}
+ 
+ 	// Set up the old scale factor
+ 	if (_scaler)
