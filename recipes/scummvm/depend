@@ -1,9 +1,6 @@
 P SSTlsolc  POSIX compatibility library
 P SSTsdl2   Simple DirectMedia Layer 2
-P SSTspfb   SPARC framebuffer rendering library
-P SSTspin   SPARC keyboard/mouse input library
-P SSTspau   SPARC audio mixing library
-P SSTspmi   SPARC parallel-port MIDI output library
+P SSTsphw   SPARC hardware interfaces
 P SSTsdi    SDL2 image loading library
 P SSTsdm    SDL2 audio mixer library
 P SSTsdn    SDL2 networking library

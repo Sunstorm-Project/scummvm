@@ -114,7 +114,7 @@ build_scummvm() {
     logged_make "${LOGS}/scummvm-install.log" install DESTDIR="${staging_destination}" || return 1
 
     # Keep the ordinary-user launcher distinct from the engine binary.
-    # The shared SSTspfb guardian owns all privileged display operations.
+    # The shared SSTsphw guardian owns all privileged display operations.
     mkdir -p "${staging_destination}${PREFIX}/libexec/scummvm" || return 1
     mv "${staging_destination}${PREFIX}/bin/scummvm" \
         "${staging_destination}${PREFIX}/libexec/scummvm/scummvm.bin" || return 1
