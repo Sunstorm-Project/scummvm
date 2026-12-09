@@ -1,6 +1,32 @@
 #!/bin/ksh
-# Machine-specific runtime selection is optional data for this user process.
-# No su/sudo, fixed account, password, or privileged shell is involved.
+# Ordinary-user entry point. Hardware privilege stays in tcx-mode-run.
 set -e
 if test -r /opt/sst/etc/scummvm-runtime.sh; then . /opt/sst/etc/scummvm-runtime.sh; fi
-exec /opt/sst/bin/run-tcx-scummvm "$@"
+base=${SST_SCUMMVM_RUNTIME:-/opt/sst/libexec/scummvm}
+program=${SST_SCUMMVM_BINARY:-$base/scummvm.bin}
+config=${SST_SCUMMVM_CONFIG:-$HOME/.scummvmrc}
+if test ! -x "$program"; then echo "Executable unavailable: $program" >&2; exit 1; fi
+LD_LIBRARY_PATH="$base/lib:/opt/sst/lib:/usr/openwin/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; export LD_LIBRARY_PATH
+# Informational commands can appear after options such as --path.
+for option in "$@"; do
+    case "$option" in
+        --version|--help|--list-games|--list-targets|--list-engines|--detect)
+            SDL_VIDEODRIVER=dummy
+            export SDL_VIDEODRIVER
+            exec "$program" --config="$config" --extrapath=/opt/sst/share/scummvm "$@"
+            ;;
+    esac
+done
+unset DISPLAY LD_PRELOAD SPARCFB_VIEWPORT_W SPARCFB_VIEWPORT_H SPARCFB_LINEBYTES || :
+SDL_VIDEODRIVER=sparcfb; export SDL_VIDEODRIVER
+SPARCFB_SCALE=${SPARCFB_SCALE:-1}
+case "$SPARCFB_SCALE" in 1|2|3|4|5|6|7|8) ;; *) echo 'Invalid SPARCFB_SCALE' >&2; exit 1 ;; esac
+export SPARCFB_SCALE
+SST_TCX_LIBRARY_PATH=$LD_LIBRARY_PATH; export SST_TCX_LIBRARY_PATH
+umask 077
+runtime=${XDG_STATE_HOME:-$HOME/.local/state}/scummvm
+mkdir -p "$runtime"
+if test -h "$runtime" || test ! -O "$runtime"; then echo 'Invalid ScummVM state directory' >&2; exit 1; fi
+# Audio device configuration runs as the caller, never as root.
+if test -x "$base/audio-port"; then "$base/audio-port" rear >> "$runtime/game.log" 2>&1; fi
+exec /opt/sst/bin/tcx-mode-run -- "$program" --config="$config" --extrapath=/opt/sst/share/scummvm "$@" >> "$runtime/game.log" 2>&1
