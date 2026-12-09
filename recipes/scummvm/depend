@@ -14,3 +14,5 @@ P SSTzlib   zlib compression library
 P SSTlmad   MPEG audio decoder (MP3)
 P SSTlogg   Ogg bitstream library
 P SSTlvor   Vorbis audio decoder libraries
+P SSTlstdc GNU C++ standard library
+P SSTlgcc  GCC runtime library
